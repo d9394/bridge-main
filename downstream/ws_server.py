@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import time
+from pathlib import Path
 from typing import Any, Callable, Awaitable, Optional
 
 from aiohttp import web
@@ -63,6 +65,37 @@ class WSServer:
         self._app.router.add_get("/api/msg/read/{token}/{n}/", self._handle_msg_read)
         self._app.router.add_get("/api/msg/send/{token}/{msg}", self._handle_msg_send)
         self._app.router.add_get("/api/msg/send/{token}/{msg}/", self._handle_msg_send)
+
+        self._app.router.add_post("/api/web/login", self._web_login)
+        self._app.router.add_get("/api/web/me", self._web_me)
+        self._app.router.add_post("/api/web/logout", self._web_logout)
+        self._app.router.add_get("/api/web/stats", self._web_stats)
+        self._app.router.add_get("/api/web/tenants", self._web_tenants_list)
+        self._app.router.add_post("/api/web/tenants", self._web_tenants_create)
+        self._app.router.add_put("/api/web/tenants/{tenant_id}", self._web_tenants_update)
+        self._app.router.add_delete("/api/web/tenants/{tenant_id}", self._web_tenants_delete)
+        self._app.router.add_post("/api/web/tenants/{tenant_id}/generate-code", self._web_tenants_gen_code)
+        self._app.router.add_get("/api/web/plugins", self._web_plugins_list)
+        self._app.router.add_post("/api/web/plugins", self._web_plugins_create)
+        self._app.router.add_get("/api/web/plugins/{plugin_id}", self._web_plugins_get)
+        self._app.router.add_put("/api/web/plugins/{plugin_id}", self._web_plugins_update)
+        self._app.router.add_delete("/api/web/plugins/{plugin_id}", self._web_plugins_delete)
+        self._app.router.add_get("/api/web/plugins/{plugin_id}/status", self._web_plugins_status)
+        self._app.router.add_get("/api/web/plugins/{plugin_id}/qr", self._web_plugins_qr)
+        self._app.router.add_post("/api/web/plugins/{plugin_id}/start", self._web_plugins_start)
+        self._app.router.add_post("/api/web/plugins/{plugin_id}/stop", self._web_plugins_stop)
+        self._app.router.add_get("/api/web/messages", self._web_messages_list)
+        self._app.router.add_get("/api/web/config", self._web_config_get)
+        self._app.router.add_put("/api/web/config", self._web_config_put)
+
+        self._app.router.add_options("/api/{path:.*}", self._handle_cors)
+
+        web_dir = Path(__file__).parent.parent / "web"
+        if web_dir.is_dir():
+            self._app.router.add_static("/web", web_dir, show_index=False)
+            self._app.router.add_get("/", self._handle_web_index)
+            self._app.router.add_get("/admin", self._handle_web_index)
+            self._app.router.add_get("/admin/{path:.*}", self._handle_web_index)
 
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
@@ -289,7 +322,9 @@ class WSServer:
     def _get_buffer(self, plugin_id: str) -> list:
         if not self.platform:
             return []
-        buf = self.platform._ds_msg_buffer.get(plugin_id)
+        tenant_id = self.platform._get_tenant_for_plugin(plugin_id)
+        tenant_buf = self.platform._ds_msg_buffer.get(tenant_id, {})
+        buf = tenant_buf.get(plugin_id)
         return list(buf) if buf else []
 
     async def _handle_msg_read(self, request: web.Request) -> web.Response:
@@ -313,7 +348,9 @@ class WSServer:
             )
 
         buffer = self._get_buffer(plugin["id"])
-        read_seq = self.platform._ds_read_seq.get(plugin["id"], 0) if self.platform else 0
+        tenant_id = self.platform._get_tenant_for_plugin(plugin["id"]) if self.platform else "default"
+        tenant_read_seq = self.platform._ds_read_seq.get(tenant_id, {}) if self.platform else {}
+        read_seq = tenant_read_seq.get(plugin["id"], 0)
         unread = [m for m in buffer if m.get("seq", 0) > read_seq]
         total = len(unread)
         if total == 0:
@@ -328,7 +365,9 @@ class WSServer:
 
         message = unread[n - 1]
         if self.platform:
-            self.platform._ds_read_seq[plugin["id"]] = max(
+            tenant_id = self.platform._get_tenant_for_plugin(plugin["id"])
+            tenant_read = self.platform._ds_read_seq.setdefault(tenant_id, {})
+            tenant_read[plugin["id"]] = max(
                 read_seq, message.get("seq", read_seq)
             )
 
@@ -354,12 +393,28 @@ class WSServer:
                 {"ok": False, "error": "platform not available"}, status=500
             )
 
+        target_ds = self.platform.router.resolve(msg, plugin.get("tenant_id", "default"))
+        if target_ds:
+            data = {
+                "type": "message.send",
+                "to": "",
+                "content": msg,
+                "message_type": "text",
+                "request_id": f"http_{int(time.time() * 1000)}",
+            }
+            success = await self.platform._on_downstream_message(plugin["id"], data)
+            if success:
+                return web.json_response({"ok": True, "to": target_ds})
+            return web.json_response(
+                {"ok": False, "error": "send failed"}, status=502
+            )
+
         buffer = self._get_buffer(plugin["id"])
         if buffer:
             last = buffer[-1]
             target_user = last.get("from") or last.get("from_user", "")
         else:
-            target_user = self.platform._last_upstream_user if self.platform else None
+            target_user = self.platform._last_upstream_user.get("*") if self.platform else None
         if not target_user:
             target_user = await self.db.get_last_inbound_user()
         if not target_user:
@@ -380,3 +435,569 @@ class WSServer:
         return web.json_response(
             {"ok": False, "error": "send failed"}, status=502
         )
+
+    # ====== CORS ======
+
+    def _cors_headers(self) -> dict:
+        return {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+
+    async def _handle_cors(self, request: web.Request) -> web.Response:
+        return web.Response(status=204, headers=self._cors_headers())
+
+    # ====== Web 管理鉴权 ======
+
+    async def _get_web_session(self, request: web.Request) -> Optional[dict]:
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return None
+        token = auth[7:]
+        return await self.db.get_web_session(token)
+
+    def _json_ok(self, data: dict) -> web.Response:
+        return web.json_response({"ok": True, **data}, headers=self._cors_headers())
+
+    def _json_err(self, msg: str, status: int = 400) -> web.Response:
+        return web.json_response({"ok": False, "error": msg}, status=status, headers=self._cors_headers())
+
+    # ====== POST /api/web/login ======
+
+    async def _web_login(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return self._json_err("invalid json")
+
+        code = body.get("code", "").strip()
+        if not code or len(code) != 6 or not code.isdigit():
+            return self._json_err("invalid code format")
+
+        result = await self.db.validate_web_code(code)
+        if not result:
+            return self._json_err("invalid or expired code", 401)
+
+        tenant_id, user_id, role = result
+        token = secrets.token_urlsafe(32)
+        await self.db.create_web_session(token, tenant_id, user_id, role)
+
+        tenant = await self.db.get_tenant(tenant_id)
+        return self._json_ok({
+            "token": token,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "role": role,
+            "tenant_name": tenant["name"] if tenant else tenant_id,
+        })
+
+    # ====== GET /api/web/me ======
+
+    async def _web_me(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        tenant = await self.db.get_tenant(session["tenant_id"])
+        return self._json_ok({
+            "tenant_id": session["tenant_id"],
+            "user_id": session["upstream_user_id"],
+            "role": session["role"],
+            "tenant_name": tenant["name"] if tenant else session["tenant_id"],
+        })
+
+    # ====== POST /api/web/logout ======
+
+    async def _web_logout(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if session:
+            await self.db.logout_web_session(
+                request.headers.get("Authorization", "")[7:]
+            )
+        return self._json_ok({"message": "logged out"})
+
+    # ====== GET /api/web/stats ======
+
+    async def _web_stats(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        if session["role"] == "admin":
+            tenants = await self.db.get_all_tenants()
+            plugins = await self.db.get_all_plugins()
+            total_messages = await self.db.get_message_count()
+            return self._json_ok({
+                "tenants": len(tenants),
+                "plugins": len(plugins),
+                "plugins_online": sum(1 for p in plugins if p["status"] == 1),
+                "total_messages": total_messages,
+            })
+        else:
+            plugins = await self.db.get_tenant_plugins(session["tenant_id"])
+            msg_count = await self.db.get_message_count(session["tenant_id"])
+            return self._json_ok({
+                "tenant_id": session["tenant_id"],
+                "plugins": len(plugins),
+                "plugins_online": sum(1 for p in plugins if p["status"] == 1),
+                "total_messages": msg_count,
+            })
+
+    # ====== GET /api/web/tenants ======
+
+    async def _web_tenants_list(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+        if session["role"] != "admin":
+            return self._json_err("forbidden", 403)
+
+        tenants = await self.db.get_all_tenants()
+        result = []
+        for t in tenants:
+            plugins = await self.db.get_tenant_plugins(t["id"])
+            config = json.loads(t["config"]) if isinstance(t["config"], str) else t["config"]
+            result.append({
+                "id": t["id"],
+                "name": t["name"],
+                "enabled": bool(t["enabled"]),
+                "role": t["role"],
+                "plugin_count": len(plugins),
+                "config": config,
+                "created_at": t["created_at"],
+            })
+        return self._json_ok({"tenants": result})
+
+    # ====== POST /api/web/tenants ======
+
+    async def _web_tenants_create(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+        if session["role"] != "admin":
+            return self._json_err("forbidden", 403)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return self._json_err("invalid json")
+
+        name = body.get("name", "").strip()
+        if not name:
+            return self._json_err("name required")
+
+        tenant_id = body.get("id", "").strip() or name.lower().replace(" ", "-")
+        config = body.get("config", {})
+
+        existing = await self.db.get_tenant(tenant_id)
+        if existing:
+            return self._json_err("tenant id already exists", 409)
+
+        await self.db.upsert_tenant(tenant_id, name, config=config)
+        return self._json_ok({"tenant_id": tenant_id})
+
+    # ====== PUT /api/web/tenants/{tenant_id} ======
+
+    async def _web_tenants_update(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+        if session["role"] != "admin":
+            return self._json_err("forbidden", 403)
+
+        tenant_id = request.match_info["tenant_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return self._json_err("invalid json")
+
+        existing = await self.db.get_tenant(tenant_id)
+        if not existing:
+            return self._json_err("tenant not found", 404)
+
+        name = body.get("name", existing["name"])
+        enabled = body.get("enabled")
+        role = body.get("role", existing["role"])
+        config = body.get("config")
+
+        await self.db.upsert_tenant(
+            tenant_id, name,
+            enabled=enabled if enabled is not None else bool(existing["enabled"]),
+            role=role,
+            config=config if config is not None else (
+                json.loads(existing["config"]) if isinstance(existing["config"], str) else existing["config"]
+            ),
+        )
+        return self._json_ok({"tenant_id": tenant_id})
+
+    # ====== DELETE /api/web/tenants/{tenant_id} ======
+
+    async def _web_tenants_delete(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+        if session["role"] != "admin":
+            return self._json_err("forbidden", 403)
+
+        tenant_id = request.match_info["tenant_id"]
+        existing = await self.db.get_tenant(tenant_id)
+        if not existing:
+            return self._json_err("tenant not found", 404)
+
+        await self.db.delete_tenant(tenant_id)
+        return self._json_ok({"tenant_id": tenant_id})
+
+    # ====== POST /api/web/tenants/{tenant_id}/generate-code ======
+
+    async def _web_tenants_gen_code(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+        if session["role"] != "admin":
+            return self._json_err("forbidden", 403)
+
+        tenant_id = request.match_info["tenant_id"]
+        existing = await self.db.get_tenant(tenant_id)
+        if not existing:
+            return self._json_err("tenant not found", 404)
+
+        code = await self.db.create_web_code(
+            tenant_id=tenant_id,
+            user_id="",
+        )
+        return self._json_ok({"code": code, "tenant_id": tenant_id})
+
+    # ====== GET /api/web/plugins ======
+
+    async def _web_plugins_list(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        if session["role"] == "admin":
+            plugins = await self.db.get_all_plugins()
+        else:
+            plugins = await self.db.get_tenant_plugins(session["tenant_id"])
+
+        result = []
+        for p in plugins:
+            item = {
+                "id": p["id"],
+                "mode": p["mode"],
+                "type": p["type"],
+                "name": p["name"],
+                "alias": p["alias"],
+                "enabled": bool(p["enabled"]),
+                "status": "online" if p["status"] == 1 else "offline",
+                "tenant_id": p["tenant_id"],
+                "app_secret": p["app_secret"] or "",
+                "connected_at": p["connected_at"],
+                "capabilities": p.get("capabilities", ["text"]),
+            }
+            if p["mode"] == "upstream" and p["type"] == "ilink":
+                status = self.platform.plugin_manager.get_instance_status(p["id"])
+                item["bound"] = status.get("bound", False)
+            result.append(item)
+        return self._json_ok({"plugins": result})
+
+    # ====== POST /api/web/plugins ======
+
+    async def _web_plugins_create(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return self._json_err("invalid json")
+
+        plugin_id = body.get("id", "").strip()
+        plugin_type = body.get("type", "opencode").strip()
+        name = body.get("name", "").strip()
+        mode = body.get("mode", "downstream").strip()
+        tenant_id = body.get("tenant_id", session["tenant_id"]).strip()
+        alias = body.get("alias", "")
+        enabled = body.get("enabled", True)
+
+        if not plugin_id or not name:
+            return self._json_err("id, name required")
+
+        if session["role"] != "admin" and tenant_id != session["tenant_id"]:
+            return self._json_err("forbidden: cannot create plugins in other tenants", 403)
+
+        tenant = await self.db.get_tenant(tenant_id)
+        if not tenant:
+            return self._json_err("tenant not found", 404)
+
+        existing = await self.db.get_plugin(plugin_id)
+        if existing:
+            return self._json_err("plugin id already exists", 409)
+
+        app_secret = body.get("app_secret", "").strip() or f"Aa-{secrets.token_urlsafe(16)}"
+
+        auto_launch_command = body.get("auto_launch_command", "")
+        auto_launch_workdir = body.get("auto_launch_workdir", ".")
+        auto_launch_restart = body.get("auto_launch_restart", "on-failure")
+
+        if mode == "upstream" and plugin_type in ("ilink", "synology"):
+            extra = body.get("extra", {})
+            if plugin_type == "synology" and not extra.get("webhook_port"):
+                existing_plugins = await self.db.get_plugins()
+                extra["webhook_port"] = self.platform.plugin_manager.allocate_synology_port(existing_plugins)
+
+            try:
+                result = await self.platform.plugin_manager.create_instance(
+                    plugin_id, plugin_type, app_secret, extra,
+                )
+                auto_launch_command = result["auto_launch_command"]
+                auto_launch_workdir = result["auto_launch_workdir"]
+                auto_launch_restart = result["auto_launch_restart"]
+            except Exception as e:
+                self.log_fn(f"[ws] instance create failed: {e}")
+
+        await self.db.upsert_plugin(
+            plugin_id, mode, plugin_type, name,
+            alias=alias, enabled=enabled,
+            app_secret=app_secret, tenant_id=tenant_id,
+            auto_launch_command=auto_launch_command,
+            auto_launch_workdir=auto_launch_workdir,
+            auto_launch_restart=auto_launch_restart,
+        )
+
+        started = None
+        if mode == "upstream" and plugin_type in ("ilink", "synology"):
+            started = await self.platform.plugin_manager.start_instance(plugin_id, plugin_type)
+
+        return self._json_ok({
+            "plugin_id": plugin_id,
+            "app_secret": app_secret,
+            "started": started,
+        })
+
+    # ====== PUT /api/web/plugins/{plugin_id} ======
+
+    async def _web_plugins_update(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        plugin_id = request.match_info["plugin_id"]
+        existing = await self.db.get_plugin(plugin_id)
+        if not existing:
+            return self._json_err("plugin not found", 404)
+
+        if session["role"] != "admin" and existing["tenant_id"] != session["tenant_id"]:
+            return self._json_err("forbidden: cannot edit plugins in other tenants", 403)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return self._json_err("invalid json")
+
+        name = body.get("name", existing["name"])
+        alias = body.get("alias", existing["alias"])
+        enabled = body.get("enabled")
+        tenant_id = body.get("tenant_id", existing["tenant_id"])
+        mode = body.get("mode", existing["mode"])
+        plugin_type = body.get("type", existing["type"])
+        app_secret = body.get("app_secret", "").strip() or existing["app_secret"]
+
+        await self.db.upsert_plugin(
+            plugin_id, mode, plugin_type, name,
+            alias=alias,
+            enabled=enabled if enabled is not None else bool(existing["enabled"]),
+            app_secret=app_secret, tenant_id=tenant_id,
+        )
+        return self._json_ok({"plugin_id": plugin_id})
+
+    # ====== DELETE /api/web/plugins/{plugin_id} ======
+
+    async def _web_plugins_delete(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        plugin_id = request.match_info["plugin_id"]
+        existing = await self.db.get_plugin(plugin_id)
+        if not existing:
+            return self._json_err("plugin not found", 404)
+
+        if session["role"] != "admin" and existing["tenant_id"] != session["tenant_id"]:
+            return self._json_err("forbidden: cannot delete plugins in other tenants", 403)
+
+        if existing["mode"] == "upstream" and existing["type"] in ("ilink", "synology"):
+            await self.platform.plugin_manager.delete_instance(plugin_id)
+
+        await self.db.delete_plugin(plugin_id)
+        return self._json_ok({"plugin_id": plugin_id})
+
+    # ====== GET /api/web/plugins/{plugin_id} ======
+
+    async def _web_plugins_get(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        plugin_id = request.match_info["plugin_id"]
+        existing = await self.db.get_plugin(plugin_id)
+        if not existing:
+            return self._json_err("plugin not found", 404)
+
+        if session["role"] != "admin" and existing["tenant_id"] != session["tenant_id"]:
+            return self._json_err("forbidden", 403)
+
+        return self._json_ok(existing)
+
+    # ====== GET /api/web/plugins/{plugin_id}/status ======
+
+    async def _web_plugins_status(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        plugin_id = request.match_info["plugin_id"]
+        existing = await self.db.get_plugin(plugin_id)
+        if not existing:
+            return self._json_err("plugin not found", 404)
+
+        if session["role"] != "admin" and existing["tenant_id"] != session["tenant_id"]:
+            return self._json_err("forbidden", 403)
+
+        if existing["mode"] != "upstream":
+            return self._json_ok({"running": False, "message": "not upstream"})
+
+        status = self.platform.plugin_manager.get_instance_status(plugin_id)
+        return self._json_ok(status)
+
+    # ====== GET /api/web/plugins/{plugin_id}/qr ======
+
+    async def _web_plugins_qr(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        plugin_id = request.match_info["plugin_id"]
+        existing = await self.db.get_plugin(plugin_id)
+        if not existing:
+            return self._json_err("plugin not found", 404)
+
+        if session["role"] != "admin" and existing["tenant_id"] != session["tenant_id"]:
+            return self._json_err("forbidden", 403)
+
+        qr_url = self.platform.plugin_manager.get_qr_url(plugin_id)
+        if qr_url:
+            return self._json_ok({"qr_url": qr_url})
+        return self._json_err("no qr available", 404)
+
+    # ====== POST /api/web/plugins/{plugin_id}/start ======
+
+    async def _web_plugins_start(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        plugin_id = request.match_info["plugin_id"]
+        existing = await self.db.get_plugin(plugin_id)
+        if not existing:
+            return self._json_err("plugin not found", 404)
+
+        if session["role"] != "admin" and existing["tenant_id"] != session["tenant_id"]:
+            return self._json_err("forbidden", 403)
+
+        if existing["mode"] != "upstream":
+            return self._json_err("not upstream", 400)
+
+        ok = await self.platform.plugin_manager.start_instance(plugin_id, existing["type"])
+        if ok:
+            return self._json_ok({"started": True})
+        return self._json_err("start failed", 500)
+
+    # ====== POST /api/web/plugins/{plugin_id}/stop ======
+
+    async def _web_plugins_stop(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        plugin_id = request.match_info["plugin_id"]
+        existing = await self.db.get_plugin(plugin_id)
+        if not existing:
+            return self._json_err("plugin not found", 404)
+
+        if session["role"] != "admin" and existing["tenant_id"] != session["tenant_id"]:
+            return self._json_err("forbidden", 403)
+
+        ok = await self.platform.plugin_manager.stop_instance(plugin_id)
+        return self._json_ok({"stopped": True})
+
+    # ====== GET /api/web/messages ======
+
+    async def _web_messages_list(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+
+        tenant_id = request.query.get("tenant_id")
+        plugin_id = request.query.get("plugin_id")
+        direction = request.query.get("direction")
+        keyword = request.query.get("keyword", "").strip() or None
+        limit = min(int(request.query.get("limit", "50")), 200)
+        offset = int(request.query.get("offset", "0"))
+
+        if session["role"] != "admin":
+            tenant_id = session["tenant_id"]
+
+        messages = await self.db.get_messages(
+            tenant_id=tenant_id, plugin_id=plugin_id,
+            direction=direction, keyword=keyword,
+            limit=limit, offset=offset,
+        )
+        total = await self.db.get_message_count(tenant_id, keyword=keyword)
+        return self._json_ok({"messages": messages, "total": total})
+
+    # ====== GET /api/web/config ======
+
+    async def _web_config_get(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+        if session["role"] != "admin":
+            return self._json_err("forbidden", 403)
+
+        raw = await self.db.get_all_config()
+        return self._json_ok({"config": raw})
+
+    # ====== PUT /api/web/config ======
+
+    async def _web_config_put(self, request: web.Request) -> web.Response:
+        session = await self._get_web_session(request)
+        if not session:
+            return self._json_err("unauthorized", 401)
+        if session["role"] != "admin":
+            return self._json_err("forbidden", 403)
+
+        try:
+            body = await request.json()
+        except Exception:
+            return self._json_err("invalid json")
+
+        configs = body.get("config", {})
+        if not isinstance(configs, dict):
+            return self._json_err("config must be a dict")
+
+        await self.db.set_config_batch(configs)
+
+        if self.platform:
+            await self.platform.reload_config()
+
+        return self._json_ok({"updated": len(configs)})
+
+    # ====== Web UI ======
+
+    async def _handle_web_index(self, request: web.Request) -> web.Response:
+        index = Path(__file__).parent.parent / "web" / "index.html"
+        if not index.exists():
+            return web.Response(text="not found", status=404)
+        return web.FileResponse(index)

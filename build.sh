@@ -2,7 +2,7 @@
 set -e
 
 IMAGE_NAME="ilink-bridge"
-TAG="${1:-v2.2.0}"
+TAG="${1:-v2.1.0}"
 
 echo "Building ${IMAGE_NAME}:${TAG}..."
 docker build -t "${IMAGE_NAME}:${TAG}" .

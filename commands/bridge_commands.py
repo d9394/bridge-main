@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import datetime
-from typing import TYPE_CHECKING
+import secrets
+from typing import TYPE_CHECKING, Optional
 
 from commands.base import parse_command
 
@@ -17,16 +18,17 @@ HELP_TEXT = """\U0001f4da ilink-bridge \u547d\u4ee4\u5217\u8868
 
 /help              \u663e\u793a\u6b64\u5e2e\u52a9
 /status            \u663e\u793a\u5e73\u53f0\u72b6\u6001
-/list              \u5217\u51fa\u6240\u6709\u63d2\u4ef6\u53ca\u5728\u7ebf\u72b6\u6001
+/list              \u5217\u51fa\u672c\u79df\u6237\u6240\u6709\u63d2\u4ef6\u53ca\u5728\u7ebf\u72b6\u6001
 /echo <text>       \u56de\u663e\u6d88\u606f\uff08\u6d4b\u8bd5\u8fde\u63a5\u7528\uff09
 /default           \u663e\u793a\u5f53\u524d\u9ed8\u8ba4\u4e0b\u6e38
-/default -list     \u5217\u51fa\u6240\u6709\u4e0b\u6e38\u53ca\u522b\u540d
-/switch <alias>    \u5207\u6362\u5230\u6307\u5b9a\u4e0b\u6e38\uff08\u5982 /switch oc1\uff09
+/default -list     \u5217\u51fa\u672c\u79df\u6237\u6240\u6709\u4e0b\u6e38\u53ca\u522b\u540d
+/switch <alias>    \u5207\u6362\u5230\u672c\u79df\u6237\u5185\u6307\u5b9a\u4e0b\u6e38\uff08\u5982 /switch oc1\uff09
 /silent on|off     \u9759\u9ed8\u6a21\u5f0f\u5f00\u5173
 /next              \u91cd\u7f6e\u6d88\u606f\u8ba1\u6570
-/version           \u663e\u793a\u7248\u672c\u4fe1\u606f
-/caps              \u663e\u793a\u6240\u6709\u63d2\u4ef6\u7684\u80fd\u529b\u914d\u7f6e
-/caps <alias>      \u663e\u793a\u6307\u5b9a\u63d2\u4ef6\u7684\u80fd\u529b"""
+/version           \u663e\u793a\u7248\u672c\u4fe1\u6068
+/caps              \u663e\u793a\u672c\u79df\u6237\u6240\u6709\u63d2\u4ef6\u7684\u80fd\u529b\u914d\u7f6e
+/caps <alias>      \u663e\u793a\u6307\u5b9a\u63d2\u4ef6\u7684\u80fd\u529b
+/web               \u751f\u6210Web\u767b\u5f55\u52a8\u6001\u7801"""
 
 
 class BridgeCommands:
@@ -44,7 +46,7 @@ class BridgeCommands:
         self.downstream_mgr = downstream_mgr
         self.db = db
 
-    async def handle(self, user_id: str, text: str) -> str | None:
+    async def handle(self, user_id: str, text: str, tenant_id: str = "default") -> str | None:
         parsed = parse_command(text)
         if not parsed:
             return None
@@ -55,23 +57,25 @@ class BridgeCommands:
         if cmd in ("help", "h"):
             return await self._cmd_help()
         elif cmd == "status":
-            return await self._cmd_status()
+            return await self._cmd_status(tenant_id)
         elif cmd == "list":
-            return await self._cmd_list()
+            return await self._cmd_list(tenant_id)
         elif cmd == "switch":
-            return await self._cmd_switch(user_id, args)
+            return await self._cmd_switch(user_id, args, tenant_id)
         elif cmd == "silent":
             return await self._cmd_silent(args)
         elif cmd == "echo":
             return await self._cmd_echo(args)
         elif cmd == "default":
-            return await self._cmd_default(args)
+            return await self._cmd_default(args, tenant_id)
         elif cmd == "next":
             return "\u2705 \u6d88\u606f\u8ba1\u6570\u5df2\u91cd\u7f6e"
         elif cmd == "version":
-            return "ilink-bridge v2.0.0"
+            return "ilink-bridge v2.1.0"
         elif cmd == "caps":
-            return await self._cmd_caps(args)
+            return await self._cmd_caps(args, tenant_id)
+        elif cmd == "web":
+            return await self._cmd_web(user_id, tenant_id)
         else:
             return None
 
@@ -82,18 +86,34 @@ class BridgeCommands:
             return f"\u23f0 {now}\uff0c{text}"
         return f"\u23f0 {now}"
 
-    async def _cmd_default(self, args: list[str]) -> str:
+    async def _cmd_default(self, args: list[str], tenant_id: str) -> str:
         if args and args[0] == "-list":
-            from downstream.downstream_manager import DownstreamManager
-            lines = ["Available downstreams:"]
-            for alias, pid, name in self.router.list_aliases():
+            lines = [f"Tenant [{tenant_id}] downstreams:"]
+            for alias, pid, name in self.router.list_aliases(tenant_id):
                 is_online = self.downstream_mgr.is_online(pid)
                 status_icon = "\U0001f4aa" if is_online else "\U0001f4a4"
                 lines.append(f"  @{alias} -> {pid} ({name}) {status_icon}")
-            if not self.config.plugins:
+            if not self.router.list_aliases(tenant_id):
                 lines.append("  (no downstreams configured)")
             return "\n".join(lines)
-        default = self.config.routing.default_downstream
+        if args:
+            target = args[0]
+            new_pid = self.router.set_tenant_default_downstream(tenant_id, target)
+            if not new_pid:
+                aliases = self.router.list_aliases(tenant_id)
+                alias_list = ", ".join(f"@{a}" for a, _, _ in aliases) if aliases else "无"
+                return f"❌ 未找到下游 {target}，可用别名: {alias_list}"
+            plugin = self.config.plugins.get(new_pid)
+            name = plugin.name if plugin else new_pid
+            alias = f" @{plugin.alias}" if plugin and plugin.alias else ""
+            tc = self.config.tenants.get(tenant_id)
+            cfg = dict(tc.__dict__) if tc else {}
+            cfg["default_downstream"] = new_pid
+            await self.db.update_tenant_config(tenant_id, cfg)
+            return f"✅ 默认下游已切换为: {new_pid} ({name}){alias}"
+        default = self.router.get_tenant_default_downstream(tenant_id)
+        if not default:
+            return f"\u274c \u79df\u6237 {tenant_id} \u672a\u914d\u7f6e\u9ed8\u8ba4\u4e0b\u6e38"
         plugin = self.config.plugins.get(default)
         name = plugin.name if plugin else default
         alias = f" @{plugin.alias}" if plugin and plugin.alias else ""
@@ -104,24 +124,24 @@ class BridgeCommands:
     async def _cmd_help(self) -> str:
         return HELP_TEXT
 
-    async def _cmd_status(self) -> str:
-        all_plugins = await self.db.get_all_plugins()
-        online = sum(1 for p in all_plugins if p["status"] == 1)
-        total = len(all_plugins)
+    async def _cmd_status(self, tenant_id: str) -> str:
+        tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
+        online = sum(1 for p in tenant_plugins if p["status"] == 1)
+        total = len(tenant_plugins)
         return (
-            f"\U0001F4CA ilink-bridge \u72b6\u6001\n"
+            f"\U0001F4CA ilink-bridge \u72b6\u6001 (tenant: {tenant_id})\n"
             f"\u63d2\u4ef6: {online}/{total} \u5728\u7ebf\n"
             f"\u5fc3\u8df3\u95f4\u9694: {self.config.heartbeat.interval_seconds}s\n"
             f"\u8d85\u65f6\u9608\u503c: {self.config.heartbeat.timeout_seconds}s"
         )
 
-    async def _cmd_list(self) -> str:
-        all_plugins = await self.db.get_all_plugins()
-        if not all_plugins:
+    async def _cmd_list(self, tenant_id: str) -> str:
+        tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
+        if not tenant_plugins:
             return "\U0001F4CB \u6682\u65e0\u63d2\u4ef6\u914d\u7f6e"
 
-        lines = ["\U0001F4CA \u63d2\u4ef6\u72b6\u6001\uff1a"]
-        for p in all_plugins:
+        lines = [f"\U0001F4CA \u63d2\u4ef6\u72b6\u6001 (tenant: {tenant_id})\uff1a"]
+        for p in tenant_plugins:
             status_icon = "\u2705" if p["status"] == 1 else "\u274c"
             mode_tag = f"[{p['mode']}]" if p["mode"] else ""
             alias = f" ({p['alias']})" if p["alias"] else ""
@@ -129,10 +149,11 @@ class BridgeCommands:
             lines.append(f"{status_icon} {mode_tag} {p['id']}{alias} - {p['name']}{enabled}")
         return "\n".join(lines)
 
-    async def _cmd_switch(self, user_id: str, args: list[str]) -> str:
+    async def _cmd_switch(self, user_id: str, args: list[str], tenant_id: str) -> str:
         if not args:
+            aliases = self.router.list_aliases(tenant_id)
             return "\u7528\u6cd5: /switch <alias>\n\u53ef\u7528\u522b\u540d: " + ", ".join(
-                f"{a}({n})" for a, _, n in self.router.list_aliases()
+                f"{a}({n})" for a, _, n in aliases
             )
 
         alias = args[0].lower()
@@ -140,7 +161,11 @@ class BridgeCommands:
         if not plugin:
             return f"\u274c \u672a\u627e\u5230\u522b\u540d '{alias}' \u5bf9\u5e94\u7684\u63d2\u4ef6"
 
-        await self.session_mgr.set_binding(user_id, plugin["id"])
+        # 检查是否属于当前租户
+        if plugin.get("tenant_id", "default") != tenant_id:
+            return f"\u274c \u522b\u540d '{alias}' \u4e0d\u5c5e\u4e8e\u5f53\u524d\u79df\u6237"
+
+        await self.session_mgr.set_binding(tenant_id, user_id, plugin["id"])
         return f"\u2705 \u5df2\u5207\u6362\u5230 {plugin['name']} ({plugin['id']})"
 
     async def _cmd_silent(self, args: list[str]) -> str:
@@ -152,9 +177,9 @@ class BridgeCommands:
         return "\u2705 \u9759\u9ed8\u6a21\u5f0f\u5df2" + ("\u5f00\u542f" if mode == "on" else "\u5173\u95ed")
 
     async def _cmd_version(self) -> str:
-        return "ilink-bridge v2.0.0"
+        return "ilink-bridge v2.1.0"
 
-    async def _cmd_caps(self, args: list[str]) -> str:
+    async def _cmd_caps(self, args: list[str], tenant_id: str) -> str:
         if args:
             alias = args[0].lower()
             plugin = await self.db.get_plugin_by_alias(alias)
@@ -170,14 +195,22 @@ class BridgeCommands:
                 f"\u80fd\u529b: {', '.join(caps)}"
             )
 
-        all_plugins = await self.db.get_all_plugins()
-        if not all_plugins:
+        tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
+        if not tenant_plugins:
             return "\U0001F4CB \u6682\u65e0\u63d2\u4ef6\u914d\u7f6e"
 
-        lines = ["\U0001f4ca \u63d2\u4ef6\u80fd\u529b\u914d\u7f6e\uff1a"]
-        for p in all_plugins:
+        lines = [f"\U0001f4ca \u63d2\u4ef6\u80fd\u529b\u914d\u7f6e (tenant: {tenant_id})\uff1a"]
+        for p in tenant_plugins:
             caps = p.get("capabilities", ["text"])
             status = "\u2705" if p["status"] == 1 else "\u274c"
             alias = f" ({p['alias']})" if p["alias"] else ""
             lines.append(f"{status} {p['id']}{alias}: {', '.join(caps)}")
         return "\n".join(lines)
+
+    async def _cmd_web(self, user_id: str, tenant_id: str) -> str:
+        code = await self.db.create_web_code(tenant_id, user_id)
+        return (
+            f"\U0001f510 Web \u767b\u5f55\u52a8\u6001\u7801\uff1a{code}\n"
+            f"\u6709\u6548\u671f 15 \u5206\u949f\uff0c\u4e00\u6b21\u6027\u4f7f\u7528\n"
+            f"\u8bbf\u95ee http://<bridge-host>:8765/"
+        )

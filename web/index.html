@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>iLink Bridge 管理台</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+:root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;--accent:#3b82f6;--accent-hover:#2563eb;--green:#22c55e;--red:#ef4444;--yellow:#eab308;--orange:#f97316}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
+.login-wrap{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
+.login-card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:40px;width:100%;max-width:400px;text-align:center}
+.login-card h1{font-size:24px;margin-bottom:8px}
+.login-card p{color:var(--muted);margin-bottom:24px;font-size:14px}
+.code-input{display:flex;gap:8px;justify-content:center;margin-bottom:20px}
+.code-input input{width:48px;height:56px;text-align:center;font-size:24px;font-weight:700;background:var(--bg);border:2px solid var(--border);border-radius:8px;color:var(--text);outline:none;transition:border .2s}
+.code-input input:focus{border-color:var(--accent)}
+.btn{padding:10px 20px;border:none;border-radius:8px;font-size:14px;font-weight:600;cursor:pointer;transition:all .2s}
+.btn-primary{background:var(--accent);color:#fff;width:100%}
+.btn-primary:hover{background:var(--accent-hover)}
+.btn-sm{padding:6px 12px;font-size:12px}
+.btn-danger{background:var(--red);color:#fff}
+.btn-danger:hover{background:#dc2626}
+.btn-ghost{background:transparent;border:1px solid var(--border);color:var(--text)}
+.btn-ghost:hover{background:var(--border)}
+.header{background:var(--card);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:100}
+.header h1{font-size:18px;font-weight:600}
+.header-right{display:flex;align-items:center;gap:12px}
+.header .user-info{color:var(--muted);font-size:13px}
+.nav{background:var(--card);border-bottom:1px solid var(--border);padding:0 24px;display:flex;gap:0}
+.nav-item{padding:12px 20px;font-size:14px;font-weight:500;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;transition:all .2s}
+.nav-item:hover{color:var(--text)}
+.nav-item.active{color:var(--accent);border-bottom-color:var(--accent)}
+.main{max-width:1200px;margin:0 auto;padding:24px}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:24px}
+.stat-card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:20px}
+.stat-card .label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+.stat-card .value{font-size:28px;font-weight:700;margin-top:4px}
+.stat-card .value.green{color:var(--green)}
+.panel{background:var(--card);border:1px solid var(--border);border-radius:10px;margin-bottom:24px}
+.panel-header{padding:16px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between}
+.panel-header h2{font-size:16px;font-weight:600}
+.panel-body{padding:20px}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;padding:10px 12px;border-bottom:1px solid var(--border)}
+td{padding:12px;border-bottom:1px solid var(--border);font-size:14px}
+tr:last-child td{border-bottom:none}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
+.badge-green{background:#166534;color:#86efac}
+.badge-red{background:#7f1d1d;color:#fca5a5}
+.badge-yellow{background:#713f12;color:#fde047}
+.badge-blue{background:#1e3a5f;color:#93c5fd}
+.empty{text-align:center;padding:40px;color:var(--muted)}
+.modal-overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:200}
+.modal{background:var(--card);border:1px solid var(--border);border-radius:12px;width:100%;max-width:480px;padding:24px}
+.modal h3{margin-bottom:16px;font-size:18px}
+.form-group{margin-bottom:16px}
+.form-group label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
+.form-group input,.form-group select{width:100%;padding:10px 12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:14px;outline:none}
+.form-group input:focus,.form-group select:focus{border-color:var(--accent)}
+.form-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:20px}
+.secret-display{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px;font-family:monospace;font-size:13px;word-break:break-all;margin:12px 0;color:var(--green)}
+.copy-hint{font-size:12px;color:var(--muted);margin-top:4px}
+.input-group{display:flex;gap:6px}
+.input-group input{flex:1}
+.input-group .btn{white-space:nowrap}
+.toast{position:fixed;top:20px;right:20px;padding:12px 20px;border-radius:8px;font-size:14px;font-weight:500;z-index:300;animation:slideIn .3s}
+.toast-success{background:#166534;color:#86efac;border:1px solid #22c55e}
+.toast-error{background:#7f1d1d;color:#fca5a5;border:1px solid #ef4444}
+@keyframes slideIn{from{transform:translateX(100%);opacity:0}to{transform:translateX(0);opacity:1}}
+.page{display:none}.page.active{display:block}
+</style>
+</head>
+<body>
+
+<div id="loginPage" class="login-wrap">
+  <div class="login-card">
+    <h1>iLink Bridge</h1>
+    <p>在微信中发送 <code>/web</code> 获取动态码</p>
+    <div class="code-input">
+      <input type="text" maxlength="1" inputmode="numeric" pattern="[0-9]" autofocus>
+      <input type="text" maxlength="1" inputmode="numeric" pattern="[0-9]">
+      <input type="text" maxlength="1" inputmode="numeric" pattern="[0-9]">
+      <input type="text" maxlength="1" inputmode="numeric" pattern="[0-9]">
+      <input type="text" maxlength="1" inputmode="numeric" pattern="[0-9]">
+      <input type="text" maxlength="1" inputmode="numeric" pattern="[0-9]">
+    </div>
+    <button class="btn btn-primary" id="loginBtn">登 录</button>
+    <p id="loginError" style="color:var(--red);margin-top:12px;font-size:13px;display:none"></p>
+  </div>
+</div>
+
+<div id="appPage" style="display:none">
+  <div class="header">
+    <h1>iLink Bridge 管理台</h1>
+    <div class="header-right">
+      <span class="user-info" id="headerUser"></span>
+      <button class="btn btn-ghost btn-sm" onclick="logout()">退出</button>
+    </div>
+  </div>
+  <div class="nav">
+    <div class="nav-item active" onclick="switchTab('dashboard')">仪表盘</div>
+    <div class="nav-item" onclick="switchTab('tenants')" id="navTenants">租户管理</div>
+    <div class="nav-item" onclick="switchTab('plugins')">插件管理</div>
+    <div class="nav-item" onclick="switchTab('messages')">历史消息</div>
+    <div class="nav-item" onclick="switchTab('settings')" id="navSettings">系统设置</div>
+  </div>
+
+  <div class="main">
+    <div id="page-dashboard" class="page active">
+      <div class="stats-grid" id="statsGrid"></div>
+      <div class="panel">
+        <div class="panel-header"><h2>插件状态</h2></div>
+        <div class="panel-body">
+          <table><thead><tr><th>ID</th><th>名称</th><th>类型</th><th>租户</th><th>状态</th></tr></thead>
+          <tbody id="dashPlugins"></tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div id="page-tenants" class="page">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>租户列表</h2>
+          <button class="btn btn-primary btn-sm" onclick="showTenantModal()">+ 新建租户</button>
+        </div>
+        <div class="panel-body">
+          <table><thead><tr><th>ID</th><th>名称</th><th>角色</th><th>插件数</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="tenantList"></tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div id="page-plugins" class="page">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>插件列表</h2>
+          <button class="btn btn-primary btn-sm" onclick="showPluginModal()">+ 新建插件</button>
+        </div>
+        <div class="panel-body">
+          <table><thead><tr><th>ID</th><th>名称</th><th>模式</th><th>租户</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="pluginList"></tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div id="page-messages" class="page">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>历史消息</h2>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="msgFilterDir" onchange="loadMessages()" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
+              <option value="">全部方向</option>
+              <option value="inbound">收到 (inbound)</option>
+              <option value="outbound">发出 (outbound)</option>
+            </select>
+            <select id="msgFilterPlugin" onchange="loadMessages()" style="padding:6px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:13px">
+              <option value="">全部插件</option>
+            </select>
+          </div>
+        </div>
+        <div class="panel-body">
+          <table><thead><tr><th style="width:80px">ID</th><th style="width:160px">时间</th><th style="width:80px">方向</th><th style="width:120px">用户</th><th style="width:120px">插件</th><th>内容</th></tr></thead>
+          <tbody id="msgList"></tbody></table>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px">
+            <span id="msgPageInfo" style="font-size:13px;color:var(--muted)"></span>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-ghost btn-sm" onclick="msgPagePrev()">上一页</button>
+              <button class="btn btn-ghost btn-sm" onclick="msgPageNext()">下一页</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="page-settings" class="page">
+      <div class="panel">
+        <div class="panel-header">
+          <h2>桥接设置</h2>
+          <button class="btn btn-primary btn-sm" onclick="saveConfig()">保存</button>
+        </div>
+        <div class="panel-body" id="settingsForm"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="modalRoot"></div>
+
+<script>
+const API = location.origin;
+let token = localStorage.getItem('bridge_token');
+let myRole = '';
+
+async function api(method, path, body) {
+  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  if (token) opts.headers['Authorization'] = 'Bearer ' + token;
+  if (body) opts.body = JSON.stringify(body);
+  const r = await fetch(API + path, opts);
+  const data = await r.json();
+  if (r.status === 401) { logout(); throw new Error('unauthorized'); }
+  return data;
+}
+
+function toast(msg, ok) {
+  const d = document.createElement('div');
+  d.className = 'toast ' + (ok ? 'toast-success' : 'toast-error');
+  d.textContent = msg;
+  document.body.appendChild(d);
+  setTimeout(() => d.remove(), 10000);
+}
+
+// ====== Login ======
+const codeInputs = document.querySelectorAll('.code-input input');
+codeInputs.forEach((inp, i) => {
+  inp.addEventListener('input', () => {
+    if (inp.value && i < 5) codeInputs[i + 1].focus();
+  });
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Backspace' && !inp.value && i > 0) codeInputs[i - 1].focus();
+    if (e.key === 'Enter') doLogin();
+  });
+});
+
+async function doLogin() {
+  const code = Array.from(codeInputs).map(i => i.value).join('');
+  if (code.length !== 6) return;
+  const errEl = document.getElementById('loginError');
+  errEl.style.display = 'none';
+  try {
+    const r = await api('POST', '/api/web/login', { code });
+    if (!r.ok) { errEl.textContent = r.error; errEl.style.display = 'block'; return; }
+    token = r.token;
+    myRole = r.role;
+    localStorage.setItem('bridge_token', token);
+    enterApp();
+  } catch (e) { errEl.textContent = '登录失败'; errEl.style.display = 'block'; }
+}
+document.getElementById('loginBtn').onclick = doLogin;
+
+function logout() {
+  token = null;
+  localStorage.removeItem('bridge_token');
+  document.getElementById('loginPage').style.display = '';
+  document.getElementById('appPage').style.display = 'none';
+  codeInputs.forEach(i => i.value = '');
+  codeInputs[0].focus();
+}
+
+async function enterApp() {
+  try {
+    const me = await api('GET', '/api/web/me');
+    myRole = me.role;
+    document.getElementById('headerUser').textContent = me.tenant_name + ' (' + me.role + ')';
+    document.getElementById('navTenants').style.display = me.role === 'admin' ? '' : 'none';
+    document.getElementById('navSettings').style.display = me.role === 'admin' ? '' : 'none';
+    document.getElementById('appPage').style.display = '';
+    document.getElementById('loginPage').style.display = 'none';
+    loadDashboard();
+  } catch (e) { logout(); }
+}
+
+// ====== Tabs ======
+function switchTab(tab) {
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+  document.getElementById('page-' + tab).classList.add('active');
+  event.target.classList.add('active');
+  if (tab === 'dashboard') loadDashboard();
+  if (tab === 'tenants') loadTenants();
+  if (tab === 'plugins') loadPlugins();
+  if (tab === 'messages') { loadMsgPlugins(); loadMessages(); }
+  if (tab === 'settings') loadConfig();
+}
+
+// ====== Dashboard ======
+async function loadDashboard() {
+  const s = await api('GET', '/api/web/stats');
+  if (!s.ok) return;
+  const g = document.getElementById('statsGrid');
+  g.innerHTML = `
+    <div class="stat-card"><div class="label">租户数</div><div class="value">${s.tenants ?? '-'}</div></div>
+    <div class="stat-card"><div class="label">插件数</div><div class="value">${s.plugins}</div></div>
+    <div class="stat-card"><div class="label">在线插件</div><div class="value green">${s.plugins_online}</div></div>
+    <div class="stat-card"><div class="label">消息总量</div><div class="value">${s.total_messages}</div></div>
+  `;
+  const p = await api('GET', '/api/web/plugins');
+  if (!p.ok) return;
+  const tb = document.getElementById('dashPlugins');
+  tb.innerHTML = p.plugins.map(x => `<tr>
+    <td><code>${x.id}</code></td><td>${x.name}</td><td>${x.mode}</td>
+    <td><span class="badge badge-blue">${x.tenant_id}</span></td>
+    <td><span class="badge ${x.status==='online'?'badge-green':'badge-red'}">${x.status}</span></td>
+  </tr>`).join('');
+}
+
+// ====== Tenants ======
+async function loadTenants() {
+  const r = await api('GET', '/api/web/tenants');
+  if (!r.ok) return;
+  const tb = document.getElementById('tenantList');
+  if (!r.tenants.length) { tb.innerHTML = '<tr><td colspan="6" class="empty">暂无租户</td></tr>'; return; }
+  tb.innerHTML = r.tenants.map(x => `<tr>
+    <td><code>${x.id}</code></td><td>${x.name}</td><td><span class="badge badge-blue">${x.role}</span></td>
+    <td>${x.plugin_count}</td>
+    <td><span class="badge ${x.enabled?'badge-green':'badge-red'}">${x.enabled?'启用':'禁用'}</span></td>
+    <td style="white-space:nowrap">
+      <span id="code_${x.id}" style="display:none;background:var(--bg);border:1px solid var(--border);border-radius:4px;padding:2px 8px;font-family:monospace;font-size:13px;color:var(--green);margin-right:6px"></span>
+      <button class="btn btn-ghost btn-sm" onclick="genTenantCode('${x.id}','${x.name}')">登录码</button>
+      <button class="btn btn-ghost btn-sm" onclick="editTenant('${x.id}')">编辑</button>
+      <button class="btn btn-danger btn-sm" onclick="deleteTenant('${x.id}','${x.name}')">删除</button>
+    </td>
+  </tr>`).join('');
+}
+
+let editingTenant = null;
+function genTenantId() {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let s = '';
+  for (let i = 0; i < 8; i++) s += chars.charAt(Math.floor(Math.random() * chars.length));
+  return s;
+}
+function showTenantModal(t) {
+  editingTenant = t || null;
+  const tid = t ? t.id : genTenantId();
+  const m = document.getElementById('modalRoot');
+  m.innerHTML = `<div class="modal-overlay" onclick="closeModal(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3>${t ? '编辑租户' : '新建租户'}</h3>
+      <div class="form-group"><label>名称</label><input id="mTName" value="${t?t.name:''}"></div>
+      <div class="form-row">
+        <div class="form-group"><label>ID</label><input id="mTId" value="${tid}" disabled></div>
+        <div class="form-group"><label>角色</label><select id="mTRole"><option value="user" ${t&&t.role==='user'?'selected':''}>user</option><option value="admin" ${t&&t.role==='admin'?'selected':''}>admin</option></select></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="document.getElementById('modalRoot').innerHTML=''">取消</button>
+        <button class="btn btn-primary" onclick="saveTenant()">保存</button>
+      </div>
+    </div>
+  </div>`;
+}
+function editTenant(id) {
+  api('GET', '/api/web/tenants').then(r => {
+    const t = r.tenants.find(x => x.id === id);
+    if (t) showTenantModal(t);
+  });
+}
+async function saveTenant() {
+  const name = document.getElementById('mTName').value.trim();
+  const id = document.getElementById('mTId').value.trim();
+  const role = document.getElementById('mTRole').value;
+  if (!name) { toast('请输入名称', false); return; }
+  let r;
+  if (editingTenant) {
+    r = await api('PUT', '/api/web/tenants/' + editingTenant.id, { name, role });
+  } else {
+    r = await api('POST', '/api/web/tenants', { id: id || undefined, name, role });
+  }
+  if (r.ok) { toast('保存成功', true); document.getElementById('modalRoot').innerHTML = ''; loadTenants(); }
+  else toast(r.error, false);
+}
+async function deleteTenant(id, name) {
+  if (!confirm('确定删除租户 "' + name + '"？')) return;
+  const r = await api('DELETE', '/api/web/tenants/' + id);
+  if (r.ok) { toast('已删除', true); loadTenants(); } else toast(r.error, false);
+}
+
+async function genTenantCode(id, name) {
+  const r = await api('POST', '/api/web/tenants/' + id + '/generate-code');
+  if (!r.ok) { toast(r.error, false); return; }
+  const codeEl = document.getElementById('code_' + id);
+  if (codeEl) {
+    codeEl.textContent = r.code;
+    codeEl.style.display = '';
+    navigator.clipboard.writeText(r.code);
+    toast('登录码已生成并复制: ' + r.code, true);
+  }
+}
+
+// ====== Plugins ======
+let pluginTenants = [];
+async function loadPlugins() {
+  if (myRole === 'admin') {
+    const tr = await api('GET', '/api/web/tenants');
+    pluginTenants = tr.tenants || [];
+  } else {
+    const me = await api('GET', '/api/web/me');
+    pluginTenants = [{ id: me.tenant_id, name: me.tenant_name || me.tenant_id }];
+  }
+  const r = await api('GET', '/api/web/plugins');
+  if (!r.ok) return;
+  const tb = document.getElementById('pluginList');
+  if (!r.plugins.length) { tb.innerHTML = '<tr><td colspan="6" class="empty">暂无插件</td></tr>'; return; }
+  tb.innerHTML = r.plugins.map(x => `<tr>
+    <td><code>${x.id}</code></td><td>${x.name}</td><td>${x.mode}</td>
+    <td><span class="badge badge-blue">${x.tenant_id}</span></td>
+    <td><span class="badge ${x.status==='online'?'badge-green':'badge-red'}">${x.status}</span></td>
+    <td>
+      <button class="btn btn-ghost btn-sm" onclick="editPlugin('${x.id}')">编辑</button>
+      <button class="btn btn-danger btn-sm" onclick="deletePlugin('${x.id}','${x.name}')">删除</button>
+    </td>
+  </tr>`).join('');
+}
+
+let editingPlugin = null;
+function showPluginModal(p) {
+  editingPlugin = p || null;
+  const tOpts = pluginTenants.map(t => `<option value="${t.id}" ${p&&p.tenant_id===t.id?'selected':''}>${t.name}</option>`).join('');
+  const secret = p ? (p.app_secret || '') : '';
+  const m = document.getElementById('modalRoot');
+  m.innerHTML = `<div class="modal-overlay" onclick="closeModal(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3>${p ? '编辑插件' : '新建插件'}</h3>
+      <div class="form-group"><label>名称</label><input id="mPName" value="${p?p.name:''}"></div>
+      <div class="form-row">
+        <div class="form-group"><label>ID</label><input id="mPId" value="${p?p.id:''}" ${p?'disabled':''}></div>
+        <div class="form-group"><label>模式</label><select id="mPMode"><option value="downstream" ${p&&p.mode==='downstream'?'selected':''}>downstream</option><option value="upstream" ${p&&p.mode==='upstream'?'selected':''}>upstream</option></select></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label>租户</label><select id="mPTenant">${tOpts}</select></div>
+        <div class="form-group"><label>别名</label><input id="mPAlias" value="${p?(p.alias||''):''}" placeholder="可选"></div>
+      </div>
+      <div class="form-group"><label>app_secret</label>
+        <div class="input-group">
+          <input id="mPSecret" value="${secret}" placeholder="点击右侧按钮生成" readonly>
+          <button class="btn btn-ghost btn-sm" onclick="genSecret()">生成</button>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="document.getElementById('modalRoot').innerHTML=''">取消</button>
+        <button class="btn btn-primary" onclick="savePlugin()">保存</button>
+      </div>
+    </div>
+  </div>`;
+}
+function genSecret() {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let s = 'Aa-';
+  for (let i = 0; i < 22; i++) s += chars.charAt(Math.floor(Math.random() * chars.length));
+  document.getElementById('mPSecret').value = s;
+}
+function editPlugin(id) {
+  api('GET', '/api/web/plugins').then(r => {
+    const p = r.plugins.find(x => x.id === id);
+    if (p) showPluginModal(p);
+  });
+}
+async function savePlugin() {
+  const name = document.getElementById('mPName').value.trim();
+  const id = document.getElementById('mPId').value.trim();
+  const mode = document.getElementById('mPMode').value;
+  const tenant_id = document.getElementById('mPTenant').value;
+  const alias = document.getElementById('mPAlias').value.trim();
+  const app_secret = document.getElementById('mPSecret').value.trim();
+  if (!name) { toast('名称必填', false); return; }
+  let r;
+  if (editingPlugin) {
+    r = await api('PUT', '/api/web/plugins/' + editingPlugin.id, { name, mode, tenant_id, alias, app_secret: app_secret || undefined });
+  } else {
+    r = await api('POST', '/api/web/plugins', { id: id || undefined, name, mode, tenant_id, alias, app_secret: app_secret || undefined });
+  }
+  if (r.ok) {
+    document.getElementById('modalRoot').innerHTML = '';
+    if (r.app_secret) {
+      document.getElementById('modalRoot').innerHTML = `<div class="modal-overlay">
+        <div class="modal"><h3>插件已创建</h3>
+        <p style="margin-bottom:8px">请保存以下 app_secret（仅显示一次）：</p>
+        <div class="secret-display">${r.app_secret}</div>
+        <p class="copy-hint">请复制后妥善保管，关闭后无法再次查看</p>
+        <div class="modal-actions"><button class="btn btn-primary" onclick="document.getElementById('modalRoot').innerHTML='';loadPlugins()">确定</button></div>
+        </div></div>`;
+    } else {
+      toast('保存成功', true);
+      loadPlugins();
+    }
+  } else toast(r.error, false);
+}
+async function deletePlugin(id, name) {
+  if (!confirm('确定删除插件 "' + name + '"？')) return;
+  const r = await api('DELETE', '/api/web/plugins/' + id);
+  if (r.ok) { toast('已删除', true); loadPlugins(); } else toast(r.error, false);
+}
+
+function closeModal(e) { if (e.target.classList.contains('modal-overlay')) e.target.remove(); }
+
+// ====== Messages ======
+let msgOffset = 0;
+const msgLimit = 50;
+let msgTotal = 0;
+
+async function loadMessages(reset) {
+  if (reset !== false) msgOffset = 0;
+  const dir = document.getElementById('msgFilterDir').value;
+  const pid = document.getElementById('msgFilterPlugin').value;
+  let url = `/api/web/messages?limit=${msgLimit}&offset=${msgOffset}`;
+  if (dir) url += `&direction=${dir}`;
+  if (pid) url += `&plugin_id=${pid}`;
+  const r = await api('GET', url);
+  if (!r.ok) return;
+  msgTotal = r.total;
+  const tb = document.getElementById('msgList');
+  if (!r.messages.length) { tb.innerHTML = '<tr><td colspan="6" class="empty">暂无消息</td></tr>'; updateMsgInfo(); return; }
+  tb.innerHTML = r.messages.map(x => {
+    const t = x.created_at ? new Date(x.created_at + 'Z').toLocaleString('zh-CN') : '-';
+    const dirLabel = x.direction === 'inbound' ? '<span class="badge badge-green">收到</span>' : '<span class="badge badge-yellow">发出</span>';
+    const content = (x.content || '').substring(0, 120).replace(/</g, '&lt;');
+    return `<tr>
+      <td>${x.id}</td><td style="font-size:12px">${t}</td><td>${dirLabel}</td>
+      <td style="font-size:12px">${x.upstream_user_id}</td>
+      <td><code style="font-size:11px">${x.plugin_id}</code></td>
+      <td style="font-size:13px;max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${content}</td>
+    </tr>`;
+  }).join('');
+  updateMsgInfo();
+}
+
+function updateMsgInfo() {
+  const from = msgOffset + 1;
+  const to = Math.min(msgOffset + msgLimit, msgTotal);
+  document.getElementById('msgPageInfo').textContent = msgTotal ? `${from}-${to} / 共 ${msgTotal} 条` : '暂无数据';
+}
+
+function msgPagePrev() { if (msgOffset > 0) { msgOffset -= msgLimit; loadMessages(false); } }
+function msgPageNext() { if (msgOffset + msgLimit < msgTotal) { msgOffset += msgLimit; loadMessages(false); } }
+
+async function loadMsgPlugins() {
+  const r = await api('GET', '/api/web/plugins');
+  if (!r.ok) return;
+  const sel = document.getElementById('msgFilterPlugin');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">全部插件</option>' + r.plugins.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+  sel.value = cur;
+}
+
+// ====== Settings ======
+const CONFIG_GROUPS = {
+  '桥接名称': [{ key: 'bridge.name', label: '桥接名称', type: 'text' }],
+  '日志': [
+    { key: 'bridge.log_level', label: '日志级别', type: 'select', options: ['DEBUG','INFO','WARNING','ERROR'] },
+    { key: 'bridge.log.level', label: '文件日志级别', type: 'select', options: ['DEBUG','INFO','WARNING','ERROR'] },
+    { key: 'bridge.log.file', label: '日志文件', type: 'text' },
+    { key: 'bridge.log.max_size_mb', label: '最大文件大小 (MB)', type: 'number' },
+    { key: 'bridge.log.backup_count', label: '备份数量', type: 'number' },
+  ],
+  'WebSocket 服务': [
+    { key: 'ws_server.host', label: '监听地址', type: 'text' },
+    { key: 'ws_server.port', label: '端口', type: 'number' },
+  ],
+  '心跳': [
+    { key: 'heartbeat.interval_seconds', label: '间隔 (秒)', type: 'number' },
+    { key: 'heartbeat.timeout_seconds', label: '超时 (秒)', type: 'number' },
+  ],
+  '文件缓存': [
+    { key: 'file_cache.enabled', label: '启用', type: 'select', options: ['true','false'] },
+    { key: 'file_cache.cache_dir', label: '缓存目录', type: 'text' },
+    { key: 'file_cache.max_days', label: '最大保留天数', type: 'number' },
+    { key: 'file_cache.cleanup_interval', label: '清理间隔 (秒)', type: 'number' },
+    { key: 'file_cache.max_file_size', label: '最大文件大小 (字节)', type: 'number' },
+    { key: 'file_cache.download_base_url', label: '下载基础URL', type: 'text' },
+  ],
+  '路由': [
+    { key: 'routing.default_downstream', label: '默认下游', type: 'text' },
+  ],
+};
+
+let configData = {};
+
+async function loadConfig() {
+  const r = await api('GET', '/api/web/config');
+  if (!r.ok) { toast(r.error, false); return; }
+  configData = r.config || {};
+  const form = document.getElementById('settingsForm');
+  let html = '';
+  for (const [group, fields] of Object.entries(CONFIG_GROUPS)) {
+    html += `<h3 style="font-size:14px;color:var(--muted);margin:16px 0 8px;text-transform:uppercase;letter-spacing:.5px">${group}</h3>`;
+    for (const f of fields) {
+      const val = configData[f.key] ?? '';
+      if (f.type === 'select') {
+        html += `<div class="form-group"><label>${f.label}</label><select id="cfg_${f.key}">`;
+        for (const o of f.options) html += `<option value="${o}"${val===o?' selected':''}>${o}</option>`;
+        html += '</select></div>';
+      } else {
+        html += `<div class="form-group"><label>${f.label}</label><input type="${f.type}" id="cfg_${f.key}" value="${val}"></div>`;
+      }
+    }
+  }
+  form.innerHTML = html;
+}
+
+async function saveConfig() {
+  const updates = {};
+  for (const [group, fields] of Object.entries(CONFIG_GROUPS)) {
+    for (const f of fields) {
+      const el = document.getElementById('cfg_' + f.key);
+      if (el) updates[f.key] = el.value;
+    }
+  }
+  const r = await api('PUT', '/api/web/config', { config: updates });
+  if (r.ok) toast('设置已保存', true);
+  else toast(r.error || '保存失败', false);
+}
+
+// ====== Init ======
+if (token) { enterApp(); } else { codeInputs[0].focus(); }
+</script>
+</body>
+</html>

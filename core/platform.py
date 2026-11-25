@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import os
 import subprocess
 import time
@@ -19,13 +20,13 @@ from downstream.ws_protocol import MessageReceived
 from upstream.upstream_manager import UpstreamManager
 from commands.bridge_commands import BridgeCommands
 from security.logger import SecurityLogger
-from utils.config_parser import AppConfig, expand_path
+from utils.config_parser import AppConfig, expand_path, PluginEntry, TenantConfig
+from core.plugin_manager import PluginInstanceManager
 
 
 class BridgePlatform:
-    def __init__(self, config: AppConfig, config_path: str = "config.yaml"):
+    def __init__(self, config: AppConfig, db: Database = None):
         self.config = config
-        self.config_path = config_path
         self._running = False
 
         log_dir = os.path.join(config.bridge.storage_dir, "logs")
@@ -36,8 +37,11 @@ class BridgePlatform:
             backup_count=config.bridge.log.backup_count,
         )
 
-        db_path = os.path.join(config.bridge.storage_dir, "bridge.db")
-        self.db = Database(db_path)
+        if db:
+            self.db = db
+        else:
+            db_path = os.path.join(config.bridge.storage_dir, "bridge.db")
+            self.db = Database(db_path)
 
         self.router = Router(config)
 
@@ -92,18 +96,88 @@ class BridgePlatform:
             db=self.db,
         )
 
-        self._ds_msg_buffer: dict[str, deque] = {}
-        self._ds_buffer_max = 200
-        self._ds_msg_seq: dict[str, int] = {}
-        self._ds_read_seq: dict[str, int] = {}
+        instances_dir = os.path.join(config.bridge.storage_dir, "plugin_instances")
+        self.plugin_manager = PluginInstanceManager(
+            instances_dir=instances_dir,
+            logger=self.sec_logger,
+        )
 
-        self._user_upstream_map: dict[str, str] = {}
-        self._last_upstream_user: Optional[str] = None
+        # ====== 按租户隔离的内存状态 ======
+        self._ds_msg_buffer: dict[str, dict[str, deque]] = {}    # tenant_id -> downstream_id -> deque
+        self._ds_buffer_max = 200
+        self._ds_msg_seq: dict[str, dict[str, int]] = {}          # tenant_id -> downstream_id -> seq
+        self._ds_read_seq: dict[str, dict[str, int]] = {}         # tenant_id -> downstream_id -> read_seq
+
+        self._user_upstream_map: dict[str, dict[str, str]] = {}   # tenant_id -> user_id -> upstream_id
+        self._last_upstream_user: dict[str, Optional[str]] = {}   # tenant_id -> user_id
         self._plugin_processes: dict[str, subprocess.Popen] = {}
-        self._last_context_tokens: dict[str, str] = {}
-        self._active_upstream: Optional[str] = None
-        self._dedup_cache: dict[str, float] = {}
+        self._last_context_tokens: dict[str, dict[str, str]] = {} # tenant_id -> user_id -> token
+        self._default_upstream: dict[str, Optional[str]] = {}     # tenant_id -> upstream_id
+        self._dedup_cache: dict[str, dict[str, float]] = {}       # tenant_id -> key -> timestamp
         self._dedup_window = 8.0
+
+        # Persist the routing decisions so a bridge restart does not send
+        # replies out through the wrong upstream: on boot the first connector
+        # to connect becomes _default_upstream (e.g. synology_main), and the
+        # in-memory per-user map is empty, so WeChat-bound messages were
+        # silently handed to the Synology channel until the user happened to
+        # message again (2026-11-11 15:27 digest lost exactly this way).
+        self._route_cache_file = os.path.join(config.bridge.storage_dir, "user_route_cache.json")
+        self._load_route_cache()
+
+    def _load_route_cache(self) -> None:
+        import json as _json
+        try:
+            with open(self._route_cache_file, "r", encoding="utf-8") as f:
+                data = _json.load(f) or {}
+            for tid, m in (data.get("user_map") or {}).items():
+                if isinstance(m, dict):
+                    self._user_upstream_map.setdefault(tid, {}).update(m)
+            for tid, uid in (data.get("default") or {}).items():
+                if uid and not self._default_upstream.get(tid):
+                    self._default_upstream[tid] = uid
+            if data:
+                self.sec_logger.info(
+                    "Route cache loaded: %d user routes, defaults=%s"
+                    % (sum(len(m) for m in self._user_upstream_map.values()), self._default_upstream)
+                )
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            self.sec_logger.error(f"Route cache load failed: {e}")
+
+    def _save_route_cache(self) -> None:
+        import json as _json
+        try:
+            os.makedirs(os.path.dirname(self._route_cache_file), exist_ok=True)
+            tmp = self._route_cache_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                _json.dump({"user_map": self._user_upstream_map, "default": self._default_upstream}, f, ensure_ascii=False)
+            os.replace(tmp, self._route_cache_file)
+        except Exception as e:
+            self.sec_logger.error(f"Route cache save failed: {e}")
+
+    def _get_tenant_for_plugin(self, plugin_id: str) -> str:
+        plugin = self.config.plugins.get(plugin_id)
+        return plugin.tenant_id if plugin else ""
+
+    def _get_tenant_config(self, tenant_id: str):
+        return self.config.tenants.get(tenant_id)
+
+    def _ensure_tenant_state(self, tenant_id: str):
+        """确保租户的内存状态已初始化"""
+        if tenant_id not in self._dedup_cache:
+            self._dedup_cache[tenant_id] = {}
+        if tenant_id not in self._ds_msg_buffer:
+            self._ds_msg_buffer[tenant_id] = {}
+        if tenant_id not in self._ds_msg_seq:
+            self._ds_msg_seq[tenant_id] = {}
+        if tenant_id not in self._user_upstream_map:
+            self._user_upstream_map[tenant_id] = {}
+        if tenant_id not in self._last_context_tokens:
+            self._last_context_tokens[tenant_id] = {}
+        if tenant_id not in self._last_upstream_user:
+            self._last_upstream_user[tenant_id] = None
 
     async def start(self):
         self._running = True
@@ -112,17 +186,104 @@ class BridgePlatform:
         await self.db.init()
         self.sec_logger.info("Database initialized")
 
-        for plugin_id, plugin in self.config.plugins.items():
-            await self.db.upsert_plugin(
-                plugin_id, plugin.mode, plugin.type, plugin.name,
-                plugin.alias, plugin.enabled, plugin.app_secret,
-                plugin.app_version, plugin.capabilities,
+        # 从数据库加载插件到 config
+        db_plugins = await self.db.get_all_plugins()
+        for p in db_plugins:
+            auto_launch = None
+            if p.get("auto_launch_command"):
+                from utils.config_parser import AutoLaunchEntry
+                auto_launch = AutoLaunchEntry(
+                    command=p["auto_launch_command"],
+                    workdir=p.get("auto_launch_workdir", "."),
+                    restart=p.get("auto_launch_restart", "on-failure"),
+                )
+            caps = ["text"]
+            if p.get("capabilities"):
+                try:
+                    import json as _json
+                    caps = _json.loads(p["capabilities"])
+                except Exception:
+                    pass
+            self.config.plugins[p["id"]] = PluginEntry(
+                mode=p["mode"], type=p["type"], name=p["name"],
+                alias=p["alias"] or "", enabled=bool(p["enabled"]),
+                app_secret=p["app_secret"] or "", app_version=p.get("app_version", 1),
+                tenant_id=p["tenant_id"],
+                auto_launch=auto_launch, capabilities=caps,
             )
-        self.sec_logger.info(
-            f"Registered {len(self.config.plugins)} plugins "
-            f"({sum(1 for p in self.config.plugins.values() if p.mode == 'upstream')} upstream, "
-            f"{sum(1 for p in self.config.plugins.values() if p.mode == 'downstream')} downstream)"
-        )
+        self.sec_logger.info(f"Loaded {len(db_plugins)} plugins from database")
+        self.router._rebuild_all()
+
+        # 从 config.yaml 补充 auto_launch 数据（首次迁移）
+        needs_update = False
+        for pid, plugin in self.config.plugins.items():
+            if plugin.auto_launch is None and plugin.mode == "upstream":
+                try:
+                    from utils.config_parser import load_config as _load_cfg
+                    yaml_cfg = _load_cfg(os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.yaml"))
+                    if pid in yaml_cfg.plugins and yaml_cfg.plugins[pid].auto_launch:
+                        plugin.auto_launch = yaml_cfg.plugins[pid].auto_launch
+                        needs_update = True
+                        self.sec_logger.info(f"Loaded auto_launch from config.yaml for {pid}")
+                except Exception:
+                    pass
+        if needs_update:
+            for pid, plugin in self.config.plugins.items():
+                if plugin.auto_launch:
+                    await self.db.upsert_plugin(
+                        pid, plugin.mode, plugin.type, plugin.name,
+                        plugin.alias, plugin.enabled, plugin.app_secret,
+                        plugin.app_version, plugin.capabilities, plugin.tenant_id,
+                        auto_launch_command=plugin.auto_launch.command,
+                        auto_launch_workdir=plugin.auto_launch.workdir,
+                        auto_launch_restart=plugin.auto_launch.restart,
+                    )
+            self.sec_logger.info("Synced auto_launch data to database")
+
+        # 从数据库加载租户到 config
+        db_tenants = await self.db.get_all_tenants()
+        for t in db_tenants:
+            import json as _json
+            cfg = _json.loads(t["config"]) if isinstance(t["config"], str) else t["config"]
+            if not isinstance(cfg, dict):
+                cfg = {}
+            # The admin API persists the whole TenantConfig (including
+            # name/enabled/role) into this JSON blob; strip keys passed
+            # explicitly below or TenantConfig(**cfg) raises
+            # "got multiple values for keyword argument" and startup dies.
+            for k in ("name", "enabled", "role"):
+                cfg.pop(k, None)
+            self.config.tenants[t["id"]] = TenantConfig(
+                name=t["name"], enabled=bool(t["enabled"]),
+                role=t["role"], **cfg,
+            )
+        self.sec_logger.info(f"Loaded {len(db_tenants)} tenants from database")
+
+        # 迁移 "default" 租户
+        new_tenant_id = await self.db.migrate_default_tenant()
+        if new_tenant_id:
+            self.sec_logger.info(f"Migrated 'default' tenant to '{new_tenant_id}'")
+            self._ensure_tenant_state(new_tenant_id)
+            for pid, p in self.config.plugins.items():
+                if p.tenant_id == "default":
+                    p.tenant_id = new_tenant_id
+            self.router._rebuild_all()
+
+        # 初始化每个租户的内存状态
+        for tenant_id in self.config.tenants:
+            self._ensure_tenant_state(tenant_id)
+        for tenant_id in set(p.tenant_id for p in self.config.plugins.values()):
+            self._ensure_tenant_state(tenant_id)
+
+        # 初始化每个租户的 default_upstream
+        # The route cache (if present) wins: get_tenant_default_upstream()
+        # falls back to the FIRST upstream plugin in config order, which can
+        # be synology_main and would silently re-route WeChat replies.
+        for tenant_id in self.config.tenants:
+            if not self._default_upstream.get(tenant_id):
+                upstream = self.router.get_tenant_default_upstream(tenant_id)
+                if upstream:
+                    self._default_upstream[tenant_id] = upstream
 
         if self.config.file_cache.enabled:
             await self.file_cache.start()
@@ -135,6 +296,40 @@ class BridgePlatform:
         await self._launch_managed_plugins()
 
         self.sec_logger.info("ilink-bridge started successfully")
+
+    def _save_config_tenant_ids(self):
+        """将迁移后的 tenant_id 保存到 storage 目录"""
+        import json
+        state_path = os.path.join(self.config.bridge.storage_dir, "tenant_state.json")
+        try:
+            state = {}
+            if os.path.exists(state_path):
+                with open(state_path, "r", encoding="utf-8") as f:
+                    state = json.load(f)
+            for pid, p in self.config.plugins.items():
+                state[pid] = p.tenant_id
+            os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2)
+            self.sec_logger.info(f"Saved tenant state to {state_path}")
+        except Exception as e:
+            self.sec_logger.info(f"Failed to save tenant state: {e}")
+
+    def _load_config_tenant_ids(self):
+        """从 storage 目录加载 tenant_id，覆盖 config 中的默认值"""
+        import json
+        state_path = os.path.join(self.config.bridge.storage_dir, "tenant_state.json")
+        if not os.path.exists(state_path):
+            return
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            for pid, tid in state.items():
+                if pid in self.config.plugins:
+                    self.config.plugins[pid].tenant_id = tid
+            self.sec_logger.info(f"Loaded tenant state from {state_path}")
+        except Exception as e:
+            self.sec_logger.info(f"Failed to load tenant state: {e}")
 
     async def stop(self):
         self._running = False
@@ -218,21 +413,62 @@ class BridgePlatform:
                 await asyncio.sleep(wait)
 
     async def reload_config(self):
-        from utils.config_parser import load_config
-
+        """从数据库重新加载插件/租户配置"""
         try:
-            new_config = load_config(self.config_path)
+            new_config = AppConfig()
+            new_config.bridge = self.config.bridge
+            new_config.ws_server = self.config.ws_server
+            new_config.heartbeat = self.config.heartbeat
+            new_config.file_cache = self.config.file_cache
+            new_config.routing = self.config.routing
+
+            db_plugins = await self.db.get_all_plugins()
+            for p in db_plugins:
+                caps = ["text"]
+                if p.get("capabilities"):
+                    try:
+                        import json as _json
+                        caps = _json.loads(p["capabilities"])
+                    except Exception:
+                        pass
+                new_config.plugins[p["id"]] = PluginEntry(
+                    mode=p["mode"], type=p["type"], name=p["name"],
+                    alias=p["alias"] or "", enabled=bool(p["enabled"]),
+                    app_secret=p["app_secret"] or "", app_version=p.get("app_version", 1),
+                    tenant_id=p["tenant_id"], capabilities=caps,
+                )
+
+            db_tenants = await self.db.get_all_tenants()
+            for t in db_tenants:
+                import json as _json
+                cfg = _json.loads(t["config"]) if isinstance(t["config"], str) else t["config"]
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                for k in ("name", "enabled", "role"):
+                    cfg.pop(k, None)
+                new_config.tenants[t["id"]] = TenantConfig(
+                    name=t["name"], enabled=bool(t["enabled"]),
+                    role=t["role"], **cfg,
+                )
         except Exception as e:
             self.sec_logger.error(f"Config reload failed: {e}")
             return False
 
         self.sec_logger.info("Reloading config.yaml...")
 
+        # 注册新租户
+        for tenant_id, tenant_cfg in new_config.tenants.items():
+            await self.db.upsert_tenant(
+                tenant_id, tenant_cfg.name, tenant_cfg.enabled, tenant_cfg.role
+            )
+            self._ensure_tenant_state(tenant_id)
+
+        # 注册新插件
         for plugin_id, plugin in new_config.plugins.items():
             await self.db.upsert_plugin(
                 plugin_id, plugin.mode, plugin.type, plugin.name,
                 plugin.alias, plugin.enabled, plugin.app_secret,
-                plugin.app_version, plugin.capabilities,
+                plugin.app_version, plugin.capabilities, plugin.tenant_id,
             )
 
         old_ids = set(self.config.plugins.keys())
@@ -253,14 +489,10 @@ class BridgePlatform:
                 if self.upstream_mgr.is_online(plugin_id):
                     await self.upstream_mgr.disconnect(plugin_id)
 
-        if self._active_upstream and self._active_upstream not in new_ids:
-            self._active_upstream = None
-            remaining = [p for p in new_config.plugins.values() if p.mode == "upstream"]
-            if remaining:
-                first = list(new_config.plugins.keys())[
-                    list(new_config.plugins.values()).index(remaining[0])
-                ]
-                self._active_upstream = first
+        # 更新每个租户的 default_upstream
+        for tenant_id in new_config.tenants:
+            if tenant_id in self._default_upstream and self._default_upstream[tenant_id] not in new_ids:
+                self._default_upstream[tenant_id] = self.router.get_tenant_default_upstream(tenant_id)
 
         self.router.update_config(new_config)
         self.downstream_mgr.update_heartbeat(
@@ -274,22 +506,32 @@ class BridgePlatform:
         self.cmd_handler.config = new_config
         self.config = new_config
         self.sec_logger.info(
-            f"Config reloaded: {len(new_config.plugins)} plugins"
+            f"Config reloaded: {len(new_config.plugins)} plugins, {len(new_config.tenants)} tenants"
         )
         return True
 
     async def _on_upstream_connect(self, upstream_id: str):
-        if self._active_upstream is None:
-            self._active_upstream = upstream_id
-            self.sec_logger.info(f"Active upstream auto-set to first connected: {upstream_id}")
+        tenant_id = self._get_tenant_for_plugin(upstream_id)
+        self._ensure_tenant_state(tenant_id)
+        if self._default_upstream.get(tenant_id) is None:
+            self._default_upstream[tenant_id] = upstream_id
+            self.sec_logger.info(f"Active upstream auto-set for tenant {tenant_id}: {upstream_id}")
+        self._save_route_cache()
 
     async def _on_upstream_disconnect(self, upstream_id: str):
-        if self._active_upstream == upstream_id:
+        tenant_id = self._get_tenant_for_plugin(upstream_id)
+        if self._default_upstream.get(tenant_id) == upstream_id:
             remaining = self.upstream_mgr.get_online_upstream_ids()
-            self._active_upstream = remaining[0] if remaining else None
+            # 过滤同租户的在线上游
+            tenant_upstreams = [
+                uid for uid in remaining
+                if self._get_tenant_for_plugin(uid) == tenant_id
+            ]
+            self._default_upstream[tenant_id] = tenant_upstreams[0] if tenant_upstreams else None
             self.sec_logger.info(
-                f"Active upstream {upstream_id} disconnected, switched to: {self._active_upstream}"
+                f"Active upstream {upstream_id} disconnected, switched to: {self._default_upstream.get(tenant_id)}"
             )
+        self._save_route_cache()
 
     async def _on_upstream_message(
         self, upstream_id: str, from_user: str, content: str, raw_data: dict
@@ -297,30 +539,34 @@ class BridgePlatform:
         if not from_user:
             return
 
-        self._active_upstream = upstream_id
+        tenant_id = self._get_tenant_for_plugin(upstream_id)
+        self._ensure_tenant_state(tenant_id)
+
+        self._default_upstream[tenant_id] = upstream_id
         context_token = raw_data.get("context_token", "")
         if context_token:
-            self._last_context_tokens[from_user] = context_token
-        self._user_upstream_map[from_user] = upstream_id
-        self._last_upstream_user = from_user
+            self._last_context_tokens[tenant_id][from_user] = context_token
+        self._user_upstream_map[tenant_id][from_user] = upstream_id
+        self._last_upstream_user[tenant_id] = from_user
+        self._save_route_cache()
 
         self.sec_logger.info(
-            f"Upstream({upstream_id}) inbound from {from_user}: {content[:100]}"
+            f"Upstream({upstream_id}) tenant={tenant_id} inbound from {from_user}: {content[:100]}"
         )
 
         stripped = content.strip()
 
         if stripped.lower() == "/online -list":
-            all_plugins = await self.db.get_all_plugins()
+            tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
             online_upstreams = set(self.upstream_mgr.get_online_upstream_ids())
             online_downstreams = set(self.downstream_mgr.get_online_app_ids())
-            lines = ["Registered plugins:"]
-            for p in all_plugins:
+            lines = [f"Tenant: {tenant_id} | Plugins:"]
+            for p in tenant_plugins:
                 mode_label = "upstream" if p["mode"] == "upstream" else "downstream"
                 is_online = (p["mode"] == "upstream" and p["id"] in online_upstreams) or \
                             (p["mode"] == "downstream" and p["id"] in online_downstreams)
                 status_str = "online" if is_online else "offline"
-                active_mark = " <ACTIVE" if p["id"] == self._active_upstream else ""
+                active_mark = " <ACTIVE" if p["id"] == self._default_upstream.get(tenant_id) else ""
                 lines.append(f"  {p['id']} ({mode_label}) [{status_str}]{active_mark}")
             reply = "\n".join(lines)
             await self.upstream_mgr.send_to_upstream(upstream_id, {
@@ -333,9 +579,10 @@ class BridgePlatform:
 
         if stripped.startswith("/") and stripped.split()[0].lower() in (
             "/help", "/h", "/status", "/list", "/echo", "/default",
-            "/switch", "/silent", "/next", "/version", "/caps"
+            "/switch", "/silent", "/next", "/version", "/caps", "/web",
+            "/tenant",
         ):
-            reply = await self.cmd_handler.handle(from_user, stripped)
+            reply = await self.cmd_handler.handle(from_user, stripped, tenant_id=tenant_id)
             if reply:
                 payload = {
                     "type": "message.send",
@@ -347,11 +594,24 @@ class BridgePlatform:
                 await self.upstream_mgr.send_to_upstream(upstream_id, payload)
             return
 
-        downstream_id = self.router.resolve(content)
+        downstream_id = self.router.resolve(content, tenant_id)
+        if downstream_id:
+            target_plugin = self.config.plugins.get(downstream_id)
+            if target_plugin and target_plugin.mode != "downstream":
+                downstream_id = None
         if not downstream_id:
-            downstream_id = await self.session_mgr.get_binding(from_user)
+            if self.router.has_explicit_mention(content):
+                mention_alias = self.router.get_explicit_mention_alias(content)
+                await self.upstream_mgr.send_to_upstream(upstream_id, {
+                    "type": "message.send",
+                    "to": from_user,
+                    "content": f"⚠️ 未找到目标 @{mention_alias}，请检查别名是否正确",
+                    "context_token": context_token,
+                })
+                return
+            downstream_id = await self.session_mgr.get_binding(tenant_id, from_user)
         if not downstream_id:
-            downstream_id = self.config.routing.default_downstream
+            downstream_id = self.router.get_tenant_default_downstream(tenant_id)
 
         clean_content = self.router.strip_mention(content, downstream_id)
 
@@ -369,11 +629,11 @@ class BridgePlatform:
         if files:
             msg_dict["files"] = files
 
-        buf = self._ds_msg_buffer.setdefault(
-            downstream_id, deque(maxlen=self._ds_buffer_max)
-        )
-        seq = self._ds_msg_seq.get(downstream_id, 0) + 1
-        self._ds_msg_seq[downstream_id] = seq
+        tenant_buf = self._ds_msg_buffer.setdefault(tenant_id, {})
+        tenant_seq = self._ds_msg_seq.setdefault(tenant_id, {})
+        buf = tenant_buf.setdefault(downstream_id, deque(maxlen=self._ds_buffer_max))
+        seq = tenant_seq.get(downstream_id, 0) + 1
+        tenant_seq[downstream_id] = seq
         msg_dict["seq"] = seq
         buf.append(dict(msg_dict))
 
@@ -386,50 +646,121 @@ class BridgePlatform:
                 "context_token": context_token,
             })
 
-        await self.db.log_message(from_user, downstream_id, "inbound", raw_data.get("message_type", "text"), content)
+        await self.db.log_message(
+            from_user, downstream_id, "inbound",
+            raw_data.get("message_type", "text"), content,
+            tenant_id=tenant_id,
+            upstream_plugin_id=upstream_id,
+        )
 
     async def _on_downstream_message(self, app_id: str, data: dict):
         msg_type = data.get("type", "")
         target_user = data.get("to", "")
+        content = data.get("content", "")
+        tenant_id = self._get_tenant_for_plugin(app_id)
+        self._ensure_tenant_state(tenant_id)
+
+        if content and msg_type in ("message", "message.send", ""):
+            target_ds = self.router.resolve(content, tenant_id)
+            if target_ds:
+                target_plugin = self.config.plugins.get(target_ds)
+                if target_plugin and target_plugin.mode == "downstream":
+                    # 跨租户检查
+                    if target_plugin.tenant_id != tenant_id:
+                        tc = self._get_tenant_config(tenant_id)
+                        allowed = tc.allowed_cross_tenant if tc else []
+                        if target_plugin.tenant_id not in allowed:
+                            self.sec_logger.info(
+                                f"Cross-tenant blocked: {tenant_id} -> {target_plugin.tenant_id}"
+                            )
+                            return False
+
+                    now = time.time()
+                    dedup_key = f"relay:{target_ds}:{hashlib.md5(content.encode()).hexdigest()}"
+                    tenant_dedup = self._dedup_cache.setdefault(tenant_id, {})
+                    if dedup_key in tenant_dedup and (now - tenant_dedup[dedup_key]) < self._dedup_window:
+                        self.sec_logger.info(
+                            f"Dedup: dropped duplicate relay to {target_ds} from {app_id}: {content[:40]}"
+                        )
+                        return False
+                    tenant_dedup[dedup_key] = now
+
+                    sender_plugin = self.config.plugins.get(app_id)
+                    sender_alias = sender_plugin.alias if sender_plugin else ""
+                    sender = sender_alias or app_id
+                    clean = self.router.strip_mention(content, target_ds)
+
+                    relay_msg = MessageReceived(
+                        request_id=f"relay_{int(time.time() * 1000)}",
+                        from_user=sender,
+                        sender_name=app_id,
+                        content=clean,
+                        message_type="text",
+                    ).to_dict()
+
+                    tenant_buf = self._ds_msg_buffer.setdefault(tenant_id, {})
+                    tenant_seq = self._ds_msg_seq.setdefault(tenant_id, {})
+                    buf = tenant_buf.setdefault(target_ds, deque(maxlen=self._ds_buffer_max))
+                    seq = tenant_seq.get(target_ds, 0) + 1
+                    tenant_seq[target_ds] = seq
+                    relay_msg["seq"] = seq
+                    buf.append(dict(relay_msg))
+
+                    self.sec_logger.info(
+                        f"Relay: {app_id} -> {target_ds}: {clean[:100]}"
+                    )
+                    await self.downstream_mgr.send_raw_to_downstream(target_ds, relay_msg)
+                    return True
 
         if not target_user:
             return False
 
         now = time.time()
+        tenant_dedup = self._dedup_cache.setdefault(tenant_id, {})
+
         request_id = data.get("request_id", "")
         if request_id and request_id.startswith(("q_", "p_")):
-            if request_id in self._dedup_cache and (now - self._dedup_cache[request_id]) < self._dedup_window:
+            if request_id in tenant_dedup and (now - tenant_dedup[request_id]) < self._dedup_window:
                 self.sec_logger.info(
                     f"Dedup: dropped duplicate request_id={request_id} to {target_user} from {app_id}"
                 )
                 return False
-            self._dedup_cache[request_id] = now
+            tenant_dedup[request_id] = now
 
         content = data.get("content", "")
         if content and msg_type in ("message", "message.send", ""):
-            import hashlib
             dedup_key = f"{target_user}:{hashlib.md5(content.encode()).hexdigest()}"
-            if dedup_key in self._dedup_cache and (now - self._dedup_cache[dedup_key]) < self._dedup_window:
+            if dedup_key in tenant_dedup and (now - tenant_dedup[dedup_key]) < self._dedup_window:
                 self.sec_logger.info(
                     f"Dedup: dropped duplicate content to {target_user} from {app_id}: {content[:40]}"
                 )
                 return False
-            self._dedup_cache[dedup_key] = now
+            tenant_dedup[dedup_key] = now
 
-        expired = [k for k, t in self._dedup_cache.items() if now - t > self._dedup_window * 2]
+        expired = [k for k, t in tenant_dedup.items() if now - t > self._dedup_window * 2]
         for k in expired:
-            del self._dedup_cache[k]
+            del tenant_dedup[k]
 
-        upstream_id = self._user_upstream_map.get(target_user)
-        if not upstream_id:
-            upstream_id = self._active_upstream
+        # Route replies through the upstream this user last messaged from (set
+        # on every inbound, see _on_upstream_message). The tenant-wide default
+        # alone is wrong after a connector restart: _on_upstream_disconnect
+        # flips it to any other online upstream in the tenant (e.g. synology_main),
+        # so WeChat replies would silently go out on the Synology channel until
+        # the user happens to send another message.
+        upstream_id = self._user_upstream_map.get(tenant_id, {}).get(target_user)
+        if not upstream_id or not self.upstream_mgr.is_online(upstream_id):
+            upstream_id = self._default_upstream.get(tenant_id)
         if not upstream_id or not self.upstream_mgr.is_online(upstream_id):
             online_upstreams = self.upstream_mgr.get_online_upstream_ids()
-            if online_upstreams:
-                upstream_id = online_upstreams[0]
+            tenant_upstreams = [
+                uid for uid in online_upstreams
+                if self._get_tenant_for_plugin(uid) == tenant_id
+            ]
+            if tenant_upstreams:
+                upstream_id = tenant_upstreams[0]
             else:
                 self.sec_logger.warn(
-                    f"No upstream available for downstream reply to {target_user}"
+                    f"No upstream available for tenant {tenant_id} downstream reply to {target_user}"
                 )
                 return False
 
@@ -448,11 +779,13 @@ class BridgePlatform:
             modified_data["content"] = f"{prefix} {content}"
 
         success = await self.upstream_mgr.send_to_upstream(upstream_id, modified_data)
-        if success:
+        if success and msg_type in ("message", "message.send", "file.send", ""):
             await self.db.log_message(
                 target_user, app_id, "outbound",
                 data.get("message_type", msg_type),
                 data.get("content", ""),
+                tenant_id=tenant_id,
+                upstream_plugin_id=upstream_id,
             )
         return success
 
@@ -520,5 +853,3 @@ class BridgePlatform:
             "to": target_user,
             "content": content,
         })
-
-
