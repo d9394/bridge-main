@@ -16,16 +16,16 @@ if TYPE_CHECKING:
 
 HELP_TEXT = """\U0001f4da ilink-bridge \u547d\u4ee4\u5217\u8868
 
-/help              \u663e\u793a\u6b64\u5e2e\u52a9
-/status            \u663e\u793a\u5e73\u53f0\u72b6\u6001
-/list              \u5217\u51fa\u672c\u79df\u6237\u6240\u6709\u63d2\u4ef6\u53ca\u5728\u7ebf\u72b6\u6001
-/echo <text>       \u56de\u663e\u6d88\u606f\uff08\u6d4b\u8bd5\u8fde\u63a5\u7528\uff09
-/default           \u663e\u793a\u5f53\u524d\u9ed8\u8ba4\u4e0b\u6e38
+/help|/h          \u663e\u793a\u6b64\u5e2e\u52a9
+/status|/s        \u663e\u793a\u5e73\u53f0\u72b6\u6001
+/list|/l          \u5217\u51fa\u672c\u79df\u6237\u6240\u6709\u63d2\u4ef6\u53ca\u5728\u7ebf\u72b6\u6001
+/echo|/e <text>    \u56de\u663e\u6d88\u606f\uff08\u6d4b\u8bd5\u8fde\u63a5\u7528\uff09
+/default|/d       \u663e\u793a\u5f53\u524d\u9ed8\u8ba4\u4e0b\u6e38
 /default -list     \u5217\u51fa\u672c\u79df\u6237\u6240\u6709\u4e0b\u6e38\u53ca\u522b\u540d
 /switch <alias>    \u5207\u6362\u5230\u672c\u79df\u6237\u5185\u6307\u5b9a\u4e0b\u6e38\uff08\u5982 /switch oc1\uff09
 /silent on|off     \u9759\u9ed8\u6a21\u5f0f\u5f00\u5173
 /next              \u91cd\u7f6e\u6d88\u606f\u8ba1\u6570
-/version           \u663e\u793a\u7248\u672c\u4fe1\u6068
+/version|/v        \u663e\u793a\u7248\u672c\u4fe1\u6068
 /caps              \u663e\u793a\u672c\u79df\u6237\u6240\u6709\u63d2\u4ef6\u7684\u80fd\u529b\u914d\u7f6e
 /caps <alias>      \u663e\u793a\u6307\u5b9a\u63d2\u4ef6\u7684\u80fd\u529b
 /web               \u751f\u6210Web\u767b\u5f55\u52a8\u6001\u7801"""
@@ -56,21 +56,21 @@ class BridgeCommands:
 
         if cmd in ("help", "h"):
             return await self._cmd_help()
-        elif cmd == "status":
+        elif cmd in ("status", "s"):
             return await self._cmd_status(tenant_id)
-        elif cmd == "list":
+        elif cmd in ("list", "l"):
             return await self._cmd_list(tenant_id)
         elif cmd == "switch":
             return await self._cmd_switch(user_id, args, tenant_id)
         elif cmd == "silent":
             return await self._cmd_silent(args)
-        elif cmd == "echo":
+        elif cmd in ("echo", "e"):
             return await self._cmd_echo(args)
-        elif cmd == "default":
+        elif cmd in ("default", "d"):
             return await self._cmd_default(args, tenant_id)
         elif cmd == "next":
             return "\u2705 \u6d88\u606f\u8ba1\u6570\u5df2\u91cd\u7f6e"
-        elif cmd == "version":
+        elif cmd in ("version", "v"):
             return "ilink-bridge v2.1.0"
         elif cmd == "caps":
             return await self._cmd_caps(args, tenant_id)
@@ -212,5 +212,5 @@ class BridgeCommands:
         return (
             f"\U0001f510 Web \u767b\u5f55\u52a8\u6001\u7801\uff1a{code}\n"
             f"\u6709\u6548\u671f 15 \u5206\u949f\uff0c\u4e00\u6b21\u6027\u4f7f\u7528\n"
-            f"\u8bbf\u95ee http://<bridge-host>:8765/"
+            f"\u8bbf\u95ee http://aprs2.hellocq.net:8765/"
         )
