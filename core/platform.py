@@ -1,4 +1,4 @@
- from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import base64
@@ -578,8 +578,8 @@ class BridgePlatform:
             return
 
         if stripped.startswith("/") and stripped.split()[0].lower() in (
-            "/help", "/h", "/status", "/list", "/echo", "/default",
-            "/switch", "/silent", "/next", "/version", "/caps", "/web",
+            "/help", "/h", "/status", "/s", "/list", "/l", "/echo", "/e", "/default", "/d",
+            "/switch", "/silent", "/next", "/version", "/v", "/caps", "/web",
             "/tenant",
         ):
             reply = await self.cmd_handler.handle(from_user, stripped, tenant_id=tenant_id)
