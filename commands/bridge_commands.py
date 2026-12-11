@@ -39,12 +39,27 @@ class BridgeCommands:
         session_mgr: "SessionManager",
         downstream_mgr: "DownstreamManager",
         db: "Database",
+        upstream_mgr: "UpstreamManager" = None,
     ):
         self.config = config
         self.router = router
         self.session_mgr = session_mgr
         self.downstream_mgr = downstream_mgr
+        self.upstream_mgr = upstream_mgr
         self.db = db
+
+    def _live_online(self, plugin: dict) -> bool:
+        """Live liveness (WS connection table), consistent with the send path; falls back to DB status for unknown modes."""
+        mode = plugin.get("mode") or ""
+        pid = plugin["id"]
+        try:
+            if mode == "downstream":
+                return self.downstream_mgr.is_online(pid)
+            if mode == "upstream" and self.upstream_mgr is not None:
+                return self.upstream_mgr.is_online(pid)
+        except Exception:
+            pass
+        return plugin.get("status") == 1
 
     async def handle(self, user_id: str, text: str, tenant_id: str = "default") -> str | None:
         parsed = parse_command(text)
@@ -126,7 +141,7 @@ class BridgeCommands:
 
     async def _cmd_status(self, tenant_id: str) -> str:
         tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
-        online = sum(1 for p in tenant_plugins if p["status"] == 1)
+        online = sum(1 for p in tenant_plugins if self._live_online(p))
         total = len(tenant_plugins)
         return (
             f"\U0001F4CA ilink-bridge \u72b6\u6001 (tenant: {tenant_id})\n"
@@ -142,7 +157,7 @@ class BridgeCommands:
 
         lines = [f"\U0001F4CA \u63d2\u4ef6\u72b6\u6001 (tenant: {tenant_id})\uff1a"]
         for p in tenant_plugins:
-            status_icon = "\u2705" if p["status"] == 1 else "\u274c"
+            status_icon = "\u2705" if self._live_online(p) else "\u274c"
             mode_tag = f"[{p['mode']}]" if p["mode"] else ""
             alias = f" ({p['alias']})" if p["alias"] else ""
             enabled = "" if p["enabled"] else " [\u5df2\u7981\u7528]"
