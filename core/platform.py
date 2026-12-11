@@ -93,6 +93,7 @@ class BridgePlatform:
             router=self.router,
             session_mgr=self.session_mgr,
             downstream_mgr=self.downstream_mgr,
+            upstream_mgr=self.upstream_mgr,
             db=self.db,
         )
 
