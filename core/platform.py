@@ -765,7 +765,7 @@ class BridgePlatform:
                 )
                 return False
 
-        if msg_type == "file.send" and not self._plugin_has_capability(upstream_id, "files"):
+        if msg_type == "file.send" and not self._upstream_accepts_files(upstream_id):
             await self._handle_file_degradation(upstream_id, target_user, data)
             return True
 
@@ -796,6 +796,37 @@ class BridgePlatform:
             return False
         return cap in (plugin.capabilities or ["text"])
 
+    # Connector types that natively support file delivery. The DB `plugins`
+    # table can carry stale/default capabilities (e.g. API-registered plugins
+    # get ["text"] even when the connector itself implements file.send), which
+    # silently degraded every file.send into a localhost download link. Trust
+    # the connector type first; only clearly text-only channels degrade.
+    _FILE_CAPABLE_TYPES = {"ilink", "wechat", "synology", "hermes"}
+
+    def _upstream_accepts_files(self, plugin_id: str) -> bool:
+        plugin = self.config.plugins.get(plugin_id)
+        if not plugin:
+            # Unknown plugin: assume the live WS connector knows what it registered
+            # for; bridge cannot verify capability without config anyway.
+            return True
+        if plugin.type in self._FILE_CAPABLE_TYPES:
+            return True
+        return "files" in (plugin.capabilities or ["text"])
+
+    @staticmethod
+    def _detect_lan_ip() -> str:
+        """Best-effort primary outbound IP (UDP connect trick, no packets sent)."""
+        import socket
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
+            finally:
+                s.close()
+        except Exception:
+            return ""
+
     def _format_size(self, size: int) -> str:
         if size < 1024:
             return f"{size} B"
@@ -825,9 +856,13 @@ class BridgePlatform:
                 if base:
                     download_url = f"{base}/api/file/{file_id}"
                 else:
+                    # ws_server.host is usually 0.0.0.0; a localhost link is
+                    # useless to a remote chat user. Prefer the detected
+                    # primary external IP, fall back to localhost only when
+                    # detection fails (local-only access).
                     host = self.config.ws_server.host
-                    if host == "0.0.0.0":
-                        host = "localhost"
+                    if not host or host == "0.0.0.0":
+                        host = self._detect_lan_ip() or "localhost"
                     port = self.config.ws_server.port
                     download_url = f"http://{host}:{port}/api/file/{file_id}"
 
