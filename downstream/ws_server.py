@@ -51,13 +51,17 @@ class WSServer:
         self._ping_task: Optional[asyncio.Task] = None
 
     async def start(self):
-        self._app = web.Application()
+        # Upload endpoint accepts files up to the cache limit plus multipart overhead.
+        max_size = (self.file_cache.max_file_size + 4 * 1024 * 1024) if self.file_cache else 8 * 1024 * 1024
+        self._app = web.Application(client_max_size=max_size)
         self._app.router.add_get("/ws/downstream", self._handle_downstream_ws)
         self._app.router.add_get("/ws/upstream", self._handle_upstream_ws)
 
         if self.file_cache:
             self._app.router.add_get("/api/file/{file_id}", self._handle_file_download)
             self._app.router.add_get("/api/file/{file_id}/info", self._handle_file_info)
+            self._app.router.add_post("/api/file/upload/{token}", self._handle_file_upload)
+            self._app.router.add_get("/api/file/delete/{token}/{file_id}", self._handle_file_delete_http)
 
         self._app.router.add_get("/api/msg/read/{token}", self._handle_msg_read)
         self._app.router.add_get("/api/msg/read/{token}/", self._handle_msg_read)
@@ -318,6 +322,81 @@ class WSServer:
         if not meta:
             return web.json_response({"error": "file not found"}, status=404)
         return web.json_response(meta)
+
+    def _file_url(self, file_id: str) -> str:
+        if self.platform:
+            try:
+                return self.platform._build_download_url(file_id)
+            except Exception:
+                pass
+        return f"http://{self.host}:{self.port}/api/file/{file_id}"
+
+    async def _handle_file_upload(self, request: web.Request) -> web.Response:
+        """POST /api/file/upload/{token}  (multipart, field "file") -> stage on bridge-main."""
+        if not self.file_cache:
+            return web.json_response({"ok": False, "error": "file cache not enabled"}, status=503)
+        token = request.match_info["token"]
+        plugin = await self.db.get_plugin_by_secret(token)
+        if not plugin:
+            return web.json_response({"ok": False, "error": "unknown token"}, status=404)
+        try:
+            reader = await request.multipart()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "multipart form required, e.g. curl -F file=@path URL"},
+                status=400)
+        part = None
+        while True:
+            p = await reader.next()
+            if p is None:
+                break
+            if getattr(p, "filename", None):
+                part = p
+                break
+        if part is None:
+            return web.json_response({"ok": False, "error": "no file part"}, status=400)
+        try:
+            data = await part.read(decode=False)
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"read failed: {e}"}, status=400)
+        if len(data) > self.file_cache.max_file_size:
+            return web.json_response(
+                {"ok": False, "error": f"file exceeds max {self.file_cache.max_file_size} bytes"}, status=413)
+        file_name = part.filename or "upload.bin"
+        mime = part.headers.get("Content-Type", "application/octet-stream")
+        try:
+            file_id = await self.file_cache.store_file(
+                data, file_name, mime,
+                source_plugin=plugin["id"], target_plugin="main",
+            )
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"store failed: {e}"}, status=500)
+        meta = self.file_cache.get_metadata(file_id) or {}
+        self.sec_logger.info(
+            f"file.upload: {plugin['id']} -> {file_id} ({file_name}, {len(data)}B) ip={request.remote}")
+        return web.json_response({
+            "ok": True,
+            "file_id": file_id,
+            "url": self._file_url(file_id),
+            "file_name": file_name,
+            "size": len(data),
+            "expire": meta.get("expire_time", ""),
+        })
+
+    async def _handle_file_delete_http(self, request: web.Request) -> web.Response:
+        """GET /api/file/delete/{token}/{file_id} -> remove a staged file."""
+        if not self.file_cache:
+            return web.json_response({"ok": False, "error": "file cache not enabled"}, status=503)
+        token = request.match_info["token"]
+        plugin = await self.db.get_plugin_by_secret(token)
+        if not plugin:
+            return web.json_response({"ok": False, "error": "unknown token"}, status=404)
+        file_id = request.match_info["file_id"]
+        info = await self.file_cache.delete_file(file_id)
+        if not info:
+            return web.json_response({"ok": False, "error": "file not found"}, status=404)
+        self.sec_logger.info(f"file.delete http: {plugin['id']} removed {file_id} ip={request.remote}")
+        return web.json_response({"ok": True, **info})
 
     def _get_buffer(self, plugin_id: str) -> list:
         if not self.platform:
