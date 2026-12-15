@@ -93,6 +93,28 @@ class FileCache:
                     return None
         return None
 
+    async def delete_file(self, file_id: str) -> Optional[dict]:
+        """删除暂存文件（数据 + 元数据）。返回被删文件的摘要，找不到返回 None。"""
+        meta = self.get_metadata(file_id) or {}
+        removed = False
+        if file_id:
+            for f in self.cache_dir.iterdir():
+                if f.name.startswith(file_id + "_"):
+                    try:
+                        f.unlink()
+                        removed = True
+                    except OSError:
+                        pass
+        if not removed:
+            return None
+        result = {
+            "file_id": file_id,
+            "file_name": meta.get("original_name", "?"),
+            "size": meta.get("size", 0),
+        }
+        self.log(f"Deleted: {file_id} ({result['file_name']}, {result['size']} bytes)")
+        return result
+
     def list_files(self) -> list[dict]:
         """列出所有缓存文件"""
         files = []
