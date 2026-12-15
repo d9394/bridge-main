@@ -30,6 +30,7 @@ HELP_TEXT = """\U0001f4da ilink-bridge \u547d\u4ee4\u5217\u8868
 /caps <alias>      \u663e\u793a\u6307\u5b9a\u63d2\u4ef6\u7684\u80fd\u529b
 /web               \u751f\u6210Web\u767b\u5f55\u52a8\u6001\u7801
 /files|/f         \u5217\u51famain\u6682\u5b58\u6587\u4ef6\u53ca\u4e0b\u8f7d\u94fe\u63a5
+/files -del <id|\u5e8f\u53f7>  \u5220\u9664\u6682\u5b58\u6587\u4ef6
 
 @main <指令>      指定由 main 直接处理（未知指令不转发下游兜底）"""
 
@@ -271,6 +272,8 @@ class BridgeCommands:
     async def _cmd_files(self, args: list[str]) -> str:
         if self.file_cache is None:
             return "⚠️ 文件缓存未启用，无暂存文件"
+        if args and args[0].lower() in ("-del", "-d", "-rm", "-delete"):
+            return await self._files_delete(args[1:])
         try:
             files = self.file_cache.list_files()
         except Exception as e:
@@ -280,12 +283,38 @@ class BridgeCommands:
         files.sort(key=lambda m: str(m.get("upload_time", "")), reverse=True)
         total = len(files)
         lines = [f"📎 main 暂存文件（共 {total} 个）:"]
-        for meta in files[: self.FILES_LIST_LIMIT]:
+        for i, meta in enumerate(files[: self.FILES_LIST_LIMIT], 1):
             name = meta.get("original_name", "?")
             fid = meta.get("file_id", "")
             expire = str(meta.get("expire_time", "")).replace("T", " ").removesuffix("Z")
-            lines.append(f"• {name}（{self._fmt_size(meta.get('size', 0))}，有效期至 {expire}）")
-            lines.append(f"  ⬇️ {self._file_download_url(fid)}")
+            lines.append(f"{i}. {name}（{self._fmt_size(meta.get('size', 0))}，有效期至 {expire}）")
+            lines.append(f"   ⬇️ {self._file_download_url(fid)}")
         if total > self.FILES_LIST_LIMIT:
             lines.append(f"…其余 {total - self.FILES_LIST_LIMIT} 个未显示")
+        lines.append("删除: /files -del <file_id|序号>")
+        return "\n".join(lines)
+
+    async def _files_delete(self, targets: list[str]) -> str:
+        if not targets:
+            return "用法: /files -del <file_id|序号>（序号见 /files 列表，从 1 起，可一次多个）"
+        try:
+            files = sorted(self.file_cache.list_files(),
+                           key=lambda m: str(m.get("upload_time", "")), reverse=True)
+        except Exception as e:
+            return f"⚠️ 读取暂存文件失败: {e}"
+        by_id = {m.get("file_id", ""): m for m in files}
+        lines = []
+        for t in targets:
+            meta = by_id.get(t)
+            if meta is None and t.isdigit() and 1 <= int(t) <= len(files):
+                meta = files[int(t) - 1]
+            if meta is None:
+                lines.append(f"⚠️ 未找到 {t}")
+                continue
+            fid = meta.get("file_id", "")
+            info = await self.file_cache.delete_file(fid)
+            if info:
+                lines.append(f"🗑 已删除 {info.get('file_name', '?')}（{fid}）")
+            else:
+                lines.append(f"⚠️ 删除失败 {fid}")
         return "\n".join(lines)
