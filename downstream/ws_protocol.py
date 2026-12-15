@@ -13,6 +13,8 @@ TYPE_CONNECT = "connect"
 TYPE_PONG = "pong"
 TYPE_MESSAGE_SEND = "message.send"
 TYPE_MESSAGE_TYPING = "message.typing"
+TYPE_FILE_STAGE = "file.stage"          # 下游把文件暂存到 bridge-main
+TYPE_FILE_DELETE = "file.delete"        # 下游删除暂存文件
 
 # Bridge → 下游
 TYPE_CONNECT_OK = "connect.ok"
@@ -20,6 +22,10 @@ TYPE_CONNECT_ERROR = "connect.error"
 TYPE_MESSAGE_RECEIVED = "message.received"
 TYPE_PING = "ping"
 TYPE_ERROR = "error"
+TYPE_FILE_STAGE_OK = "file.stage.ok"
+TYPE_FILE_STAGE_ERROR = "file.stage.error"
+TYPE_FILE_DELETE_OK = "file.delete.ok"
+TYPE_FILE_DELETE_ERROR = "file.delete.error"
 
 
 @dataclass
