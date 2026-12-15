@@ -28,7 +28,10 @@ HELP_TEXT = """\U0001f4da ilink-bridge \u547d\u4ee4\u5217\u8868
 /version|/v        \u663e\u793a\u7248\u672c\u4fe1\u6068
 /caps              \u663e\u793a\u672c\u79df\u6237\u6240\u6709\u63d2\u4ef6\u7684\u80fd\u529b\u914d\u7f6e
 /caps <alias>      \u663e\u793a\u6307\u5b9a\u63d2\u4ef6\u7684\u80fd\u529b
-/web               \u751f\u6210Web\u767b\u5f55\u52a8\u6001\u7801"""
+/web               \u751f\u6210Web\u767b\u5f55\u52a8\u6001\u7801
+/files|/f         \u5217\u51famain\u6682\u5b58\u6587\u4ef6\u53ca\u4e0b\u8f7d\u94fe\u63a5
+
+@main <指令>      指定由 main 直接处理（未知指令不转发下游兜底）"""
 
 
 class BridgeCommands:
@@ -40,6 +43,8 @@ class BridgeCommands:
         downstream_mgr: "DownstreamManager",
         db: "Database",
         upstream_mgr: "UpstreamManager" = None,
+        file_cache=None,
+        file_url_builder=None,
     ):
         self.config = config
         self.router = router
@@ -47,6 +52,11 @@ class BridgeCommands:
         self.downstream_mgr = downstream_mgr
         self.upstream_mgr = upstream_mgr
         self.db = db
+        self.file_cache = file_cache
+        self.file_url_builder = file_url_builder
+
+    # Max entries shown by /files before the "...N more" note.
+    FILES_LIST_LIMIT = 20
 
     def _live_online(self, plugin: dict) -> bool:
         """Live liveness (WS connection table), consistent with the send path; falls back to DB status for unknown modes."""
@@ -91,6 +101,8 @@ class BridgeCommands:
             return await self._cmd_caps(args, tenant_id)
         elif cmd == "web":
             return await self._cmd_web(user_id, tenant_id)
+        elif cmd in ("files", "f"):
+            return await self._cmd_files(args)
         else:
             return None
 
@@ -229,3 +241,51 @@ class BridgeCommands:
             f"\u6709\u6548\u671f 15 \u5206\u949f\uff0c\u4e00\u6b21\u6027\u4f7f\u7528\n"
             f"\u8bbf\u95ee http://aprs2.hellocq.net:8765/"
         )
+
+    @staticmethod
+    def _fmt_size(size) -> str:
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            return "?"
+        if size < 1024:
+            return f"{size} B"
+        if size < 1024 * 1024:
+            return f"{size / 1024:.1f} KB"
+        return f"{size / (1024 * 1024):.1f} MB"
+
+    def _file_download_url(self, file_id: str) -> str:
+        """Direct HTTP link; the platform-provided builder knows the external base URL."""
+        if self.file_url_builder:
+            try:
+                return self.file_url_builder(file_id)
+            except Exception:
+                pass
+        base = ""
+        try:
+            base = (self.config.file_cache.download_base_url or "").rstrip("/")
+        except Exception:
+            pass
+        return f"{base}/api/file/{file_id}" if base else f"/api/file/{file_id}"
+
+    async def _cmd_files(self, args: list[str]) -> str:
+        if self.file_cache is None:
+            return "⚠️ 文件缓存未启用，无暂存文件"
+        try:
+            files = self.file_cache.list_files()
+        except Exception as e:
+            return f"⚠️ 读取暂存文件失败: {e}"
+        if not files:
+            return "📭 main 上暂无暂存文件（文件在降级发送时自动暂存）"
+        files.sort(key=lambda m: str(m.get("upload_time", "")), reverse=True)
+        total = len(files)
+        lines = [f"📎 main 暂存文件（共 {total} 个）:"]
+        for meta in files[: self.FILES_LIST_LIMIT]:
+            name = meta.get("original_name", "?")
+            fid = meta.get("file_id", "")
+            expire = str(meta.get("expire_time", "")).replace("T", " ").removesuffix("Z")
+            lines.append(f"• {name}（{self._fmt_size(meta.get('size', 0))}，有效期至 {expire}）")
+            lines.append(f"  ⬇️ {self._file_download_url(fid)}")
+        if total > self.FILES_LIST_LIMIT:
+            lines.append(f"…其余 {total - self.FILES_LIST_LIMIT} 个未显示")
+        return "\n".join(lines)
