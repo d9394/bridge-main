@@ -63,6 +63,44 @@ app_secret: "your-secret"
 
 ## 使用
 
+### @main 直达路由
+
+微信消息加 `@main` 前缀 → 只由 main 直接处理，不转发下游兜底：
+
+- `@main /files`、`@main /status`、`@main /help` 等内置指令直接回上游
+- `@main 未知指令` 或 `@main 随便说说` → main 提示，**不转发**下游 default 兜底
+- 不带 `@main` 的消息路由不变（别名 > 会话绑定 > default 兜底）
+
+### 文件暂存与下载
+
+文件发到 bridge-main 暂存（默认 14 天），生成 HTTP 直链：
+
+**HTTP 上传**（token = 任意插件 app_secret）：
+
+```bash
+curl -F file=@本地文件 http://host:8765/api/file/upload/<app_secret>
+# -> {"ok": true, "file_id": "...", "url": "http://host:8765/api/file/<file_id>", "expire": "..."}
+```
+
+**WS 暂存**（下游插件）：
+
+```json
+{"type": "file.stage", "request_id": "r1", "file_name": "x.bin", "file_data": "<base64>"}
+// -> {"type": "file.stage.ok", "file_id": "...", "url": "...", "expire": "..."}
+```
+
+**删除**（三路等价）：
+
+```bash
+curl http://host:8765/api/file/delete/<app_secret>/<file_id>   # HTTP
+{"type": "file.delete", "file_id": "<file_id>"}                # WS -> file.delete.ok
+@main /files -del <file_id|序号>                                # 微信
+```
+
+**查询**：微信 `@main /files`（或 `/f`）列出暂存文件 + 直链。
+
+上游 `message.received` 若带 `file_data`（非 text）会自动暂存并把直链发给用户（现 WeChat 连接器只转发 text，预留）。
+
 ### 构建
 
 ```bash
@@ -110,6 +148,15 @@ docker run -d \
 
 - `POST /api/messages` - 发送消息
 - `GET /api/files/{filename}` - 获取文件
+- `POST /api/file/upload/{token}` - 上传暂存文件（multipart，token=插件 app_secret），返回直链
+- `GET /api/file/{file_id}` - 下载暂存文件（直链）
+- `GET /api/file/{file_id}/info` - 暂存文件元数据
+- `GET /api/file/delete/{token}/{file_id}` - 删除暂存文件
+
+### WebSocket 消息类型（文件相关）
+
+- 下游→Bridge：`file.stage`（base64 暂存）、`file.delete`（删除）
+- Bridge→下游：`file.stage.ok` / `file.stage.error`、`file.delete.ok` / `file.delete.error`
 
 ## 插件开发
 
