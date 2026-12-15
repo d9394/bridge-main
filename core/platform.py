@@ -608,6 +608,29 @@ class BridgePlatform:
                 await self.upstream_mgr.send_to_upstream(upstream_id, payload)
                 return
 
+        # Inbound media carrying inline file data: stage it on bridge-main and
+        # hand the user a durable HTTP link. The current WeChat connector only
+        # forwards text, so this stays dormant until connectors send file data.
+        if raw_data.get("file_data") and raw_data.get("message_type", "text") != "text":
+            staged = await self._stage_upstream_file(upstream_id, raw_data)
+            if staged:
+                content = (
+                    f"📎 已暂存: {staged['file_name']} ({self._format_size(staged['size'])})\n"
+                    f"⬇️ 下载链接: {staged['url']}\n"
+                    f"⏰ 链接有效期: {self.file_cache.max_days} 天"
+                )
+                payload = {"type": "message.send", "to": from_user, "content": content}
+                if context_token:
+                    payload["context_token"] = context_token
+                await self.upstream_mgr.send_to_upstream(upstream_id, payload)
+                await self.db.log_message(
+                    from_user, upstream_id, "inbound", raw_data.get("message_type", "file"),
+                    staged["file_name"],
+                    tenant_id=tenant_id,
+                    upstream_plugin_id=upstream_id,
+                )
+                return
+
         downstream_id = self.router.resolve(content, tenant_id)
         if downstream_id:
             target_plugin = self.config.plugins.get(downstream_id)
@@ -667,6 +690,102 @@ class BridgePlatform:
             upstream_plugin_id=upstream_id,
         )
 
+    async def _handle_file_stage(self, app_id: str, data: dict) -> bool:
+        """file.stage: downstream stores a file on bridge-main, gets a direct HTTP link back."""
+        request_id = data.get("request_id", "")
+
+        def err(message: str) -> dict:
+            return {"type": "file.stage.error", "request_id": request_id, "message": message}
+
+        if not self.config.file_cache.enabled or not self.file_cache:
+            await self.downstream_mgr.send_raw_to_downstream(app_id, err("文件缓存未启用"))
+            return True
+        file_data_b64 = data.get("file_data", "")
+        file_name = data.get("file_name", "") or "file"
+        if not file_data_b64:
+            await self.downstream_mgr.send_raw_to_downstream(app_id, err("缺少 file_data"))
+            return True
+        try:
+            file_bytes = base64.b64decode(file_data_b64)
+        except Exception as e:
+            await self.downstream_mgr.send_raw_to_downstream(app_id, err(f"file_data base64 解码失败: {e}"))
+            return True
+        if len(file_bytes) > self.file_cache.max_file_size:
+            await self.downstream_mgr.send_raw_to_downstream(
+                app_id, err(f"文件超过大小上限 {self._format_size(self.file_cache.max_file_size)}"))
+            return True
+        try:
+            file_id = await self.file_cache.store_file(
+                file_bytes, file_name, data.get("mime_type", "application/octet-stream"),
+                source_plugin=app_id, target_plugin="main",
+            )
+        except Exception as e:
+            await self.downstream_mgr.send_raw_to_downstream(app_id, err(f"暂存失败: {e}"))
+            return True
+        meta = self.file_cache.get_metadata(file_id) or {}
+        await self.downstream_mgr.send_raw_to_downstream(app_id, {
+            "type": "file.stage.ok",
+            "request_id": request_id,
+            "file_id": file_id,
+            "file_name": file_name,
+            "size": len(file_bytes),
+            "expire": meta.get("expire_time", ""),
+            "url": self._build_download_url(file_id),
+        })
+        self.sec_logger.info(f"file.stage: {app_id} -> {file_id} ({file_name}, {len(file_bytes)}B)")
+        return True
+
+    async def _handle_file_delete_ws(self, app_id: str, data: dict) -> bool:
+        """file.delete: downstream removes a staged file by file_id."""
+        request_id = data.get("request_id", "")
+        file_id = data.get("file_id", "")
+        info = await self.file_cache.delete_file(file_id) if (self.file_cache and file_id) else None
+        if info:
+            reply = {
+                "type": "file.delete.ok",
+                "request_id": request_id,
+                "file_id": file_id,
+                "file_name": info.get("file_name", ""),
+            }
+            self.sec_logger.info(f"file.delete: {app_id} removed {file_id}")
+        else:
+            reply = {
+                "type": "file.delete.error",
+                "request_id": request_id,
+                "file_id": file_id,
+                "message": "文件不存在或已删除",
+            }
+        await self.downstream_mgr.send_raw_to_downstream(app_id, reply)
+        return True
+
+    async def _stage_upstream_file(self, upstream_id: str, raw_data: dict) -> Optional[dict]:
+        """Stage an inbound upstream media message that carries inline file data."""
+        if not self.config.file_cache.enabled or not self.file_cache:
+            return None
+        try:
+            file_bytes = base64.b64decode(raw_data.get("file_data", ""))
+        except Exception:
+            return None
+        if not file_bytes:
+            return None
+        file_name = raw_data.get("file_name") or f"{raw_data.get('message_type', 'file')}_{int(time.time())}"
+        try:
+            file_id = await self.file_cache.store_file(
+                file_bytes, file_name, raw_data.get("mime_type", "application/octet-stream"),
+                source_plugin=upstream_id, target_plugin="main",
+            )
+        except Exception as e:
+            self.sec_logger.error(f"upstream file stage failed: {e}")
+            return None
+        meta = self.file_cache.get_metadata(file_id) or {}
+        return {
+            "file_id": file_id,
+            "file_name": file_name,
+            "size": len(file_bytes),
+            "url": self._build_download_url(file_id),
+            "expire": meta.get("expire_time", ""),
+        }
+
     async def _online_list_reply(self, tenant_id: str) -> str:
         tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
         online_upstreams = set(self.upstream_mgr.get_online_upstream_ids())
@@ -700,6 +819,13 @@ class BridgePlatform:
         content = data.get("content", "")
         tenant_id = self._get_tenant_for_plugin(app_id)
         self._ensure_tenant_state(tenant_id)
+
+        # Explicit downstream -> bridge-main file staging (and delete): never
+        # routed to an upstream user, the reply goes back to the plugin itself.
+        if msg_type == "file.stage":
+            return await self._handle_file_stage(app_id, data)
+        if msg_type == "file.delete":
+            return await self._handle_file_delete_ws(app_id, data)
 
         if content and msg_type in ("message", "message.send", ""):
             target_ds = self.router.resolve(content, tenant_id)
