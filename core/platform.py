@@ -95,6 +95,8 @@ class BridgePlatform:
             downstream_mgr=self.downstream_mgr,
             upstream_mgr=self.upstream_mgr,
             db=self.db,
+            file_cache=self.file_cache,
+            file_url_builder=self._build_download_url,
         )
 
         instances_dir = os.path.join(config.bridge.storage_dir, "plugin_instances")
@@ -558,18 +560,7 @@ class BridgePlatform:
         stripped = content.strip()
 
         if stripped.lower() == "/online -list":
-            tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
-            online_upstreams = set(self.upstream_mgr.get_online_upstream_ids())
-            online_downstreams = set(self.downstream_mgr.get_online_app_ids())
-            lines = [f"Tenant: {tenant_id} | Plugins:"]
-            for p in tenant_plugins:
-                mode_label = "upstream" if p["mode"] == "upstream" else "downstream"
-                is_online = (p["mode"] == "upstream" and p["id"] in online_upstreams) or \
-                            (p["mode"] == "downstream" and p["id"] in online_downstreams)
-                status_str = "online" if is_online else "offline"
-                active_mark = " <ACTIVE" if p["id"] == self._default_upstream.get(tenant_id) else ""
-                lines.append(f"  {p['id']} ({mode_label}) [{status_str}]{active_mark}")
-            reply = "\n".join(lines)
+            reply = await self._online_list_reply(tenant_id)
             await self.upstream_mgr.send_to_upstream(upstream_id, {
                 "type": "message.send",
                 "to": from_user,
@@ -581,7 +572,7 @@ class BridgePlatform:
         if stripped.startswith("/") and stripped.split()[0].lower() in (
             "/help", "/h", "/status", "/s", "/list", "/l", "/echo", "/e", "/default", "/d",
             "/switch", "/silent", "/next", "/version", "/v", "/caps", "/web",
-            "/tenant",
+            "/files", "/f", "/tenant",
         ):
             reply = await self.cmd_handler.handle(from_user, stripped, tenant_id=tenant_id)
             if reply:
@@ -594,6 +585,28 @@ class BridgePlatform:
                     payload["context_token"] = context_token
                 await self.upstream_mgr.send_to_upstream(upstream_id, payload)
             return
+
+        # "@main <cmd>" hands the message to bridge-main itself: built-in
+        # commands only, never forwarded to the tenant default downstream.
+        # Without the prefix, routing (alias > binding > default) is unchanged.
+        # A downstream plugin that actually owns the alias "main" keeps it.
+        if stripped.lower() == "@main" or stripped.lower().startswith("@main "):
+            main_alias_taken = any(
+                alias.lower() == "main"
+                for alias, _, _ in self.router.list_aliases(tenant_id)
+            )
+            if not main_alias_taken:
+                rest = stripped[5:].strip()
+                reply = await self._handle_main_direct(from_user, rest, tenant_id)
+                payload = {
+                    "type": "message.send",
+                    "to": from_user,
+                    "content": reply,
+                }
+                if context_token:
+                    payload["context_token"] = context_token
+                await self.upstream_mgr.send_to_upstream(upstream_id, payload)
+                return
 
         downstream_id = self.router.resolve(content, tenant_id)
         if downstream_id:
@@ -653,6 +666,33 @@ class BridgePlatform:
             tenant_id=tenant_id,
             upstream_plugin_id=upstream_id,
         )
+
+    async def _online_list_reply(self, tenant_id: str) -> str:
+        tenant_plugins = await self.db.get_tenant_plugins(tenant_id)
+        online_upstreams = set(self.upstream_mgr.get_online_upstream_ids())
+        online_downstreams = set(self.downstream_mgr.get_online_app_ids())
+        lines = [f"Tenant: {tenant_id} | Plugins:"]
+        for p in tenant_plugins:
+            mode_label = "upstream" if p["mode"] == "upstream" else "downstream"
+            is_online = (p["mode"] == "upstream" and p["id"] in online_upstreams) or \
+                        (p["mode"] == "downstream" and p["id"] in online_downstreams)
+            status_str = "online" if is_online else "offline"
+            active_mark = " <ACTIVE" if p["id"] == self._default_upstream.get(tenant_id) else ""
+            lines.append(f"  {p['id']} ({mode_label}) [{status_str}]{active_mark}")
+        return "\n".join(lines)
+
+    async def _handle_main_direct(self, from_user: str, rest: str, tenant_id: str) -> str:
+        """Handle a '@main ...' message: built-in commands only, no downstream fallback."""
+        if not rest:
+            return "ℹ️ 用法: @main <内置指令>（如 @main /status、@main /files）。@main 消息只由 main 处理，不转发下游。"
+        if rest.lower() == "/online -list":
+            return await self._online_list_reply(tenant_id)
+        if rest.startswith("/"):
+            reply = await self.cmd_handler.handle(from_user, rest, tenant_id=tenant_id)
+            if reply:
+                return reply
+            return f"⚠️ 未知指令 {rest.split()[0]}，main 不转发该消息。发送 @main /help 查看内置指令。"
+        return "ℹ️ @main 只处理内置指令，不转发普通消息。发送 @main /help 查看指令列表。"
 
     async def _on_downstream_message(self, app_id: str, data: dict):
         msg_type = data.get("type", "")
@@ -827,6 +867,19 @@ class BridgePlatform:
         except Exception:
             return ""
 
+    def _build_download_url(self, file_id: str) -> str:
+        """Direct HTTP URL for a cached file. download_base_url wins; otherwise
+        ws_server.host is usually 0.0.0.0 and a localhost link is useless to a
+        remote chat user -- prefer the detected primary external IP, fall back
+        to localhost only when detection fails (local-only access)."""
+        base = self.config.file_cache.download_base_url
+        if base:
+            return f"{base.rstrip('/')}/api/file/{file_id}"
+        host = self.config.ws_server.host
+        if not host or host == "0.0.0.0":
+            host = self._detect_lan_ip() or "localhost"
+        return f"http://{host}:{self.config.ws_server.port}/api/file/{file_id}"
+
     def _format_size(self, size: int) -> str:
         if size < 1024:
             return f"{size} B"
@@ -852,19 +905,7 @@ class BridgePlatform:
                     source_plugin=data.get("app_id", ""),
                     target_plugin=upstream_id,
                 )
-                base = self.config.file_cache.download_base_url
-                if base:
-                    download_url = f"{base}/api/file/{file_id}"
-                else:
-                    # ws_server.host is usually 0.0.0.0; a localhost link is
-                    # useless to a remote chat user. Prefer the detected
-                    # primary external IP, fall back to localhost only when
-                    # detection fails (local-only access).
-                    host = self.config.ws_server.host
-                    if not host or host == "0.0.0.0":
-                        host = self._detect_lan_ip() or "localhost"
-                    port = self.config.ws_server.port
-                    download_url = f"http://{host}:{port}/api/file/{file_id}"
+                download_url = self._build_download_url(file_id)
 
                 content = (
                     f"📎 文件: {file_name} ({self._format_size(file_size)})\n"
