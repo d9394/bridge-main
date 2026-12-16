@@ -89,6 +89,15 @@ curl -F file=@本地文件 http://host:8765/api/file/upload/<app_secret>
 // -> {"type": "file.stage.ok", "file_id": "...", "url": "...", "expire": "..."}
 ```
 
+**下游 file.send 指定 `to="@main"`**（语义明确地把文件发给 main 平台本身）：
+
+```json
+{"type": "file.send", "to": "@main", "request_id": "r2", "file_name": "x.bin", "file_data": "<base64>"}
+// -> {"type": "file.stage.ok", "url": "..."}   回包给发送插件
+```
+
+`to` 匹配 `@main`/`main`（大小写、首尾空格不敏感）。发非文件消息给 `to="@main"` 会回 `file.stage.error` 提示只收文件。
+
 **删除**（三路等价）：
 
 ```bash
