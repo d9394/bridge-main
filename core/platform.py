@@ -827,6 +827,20 @@ class BridgePlatform:
         if msg_type == "file.delete":
             return await self._handle_file_delete_ws(app_id, data)
 
+        # to="@main" on a file.send: deliver the file to bridge-main itself -
+        # stage it and reply to the plugin with the download link (file.stage.ok).
+        # Text to @main gets a usage hint instead of a user-lookup miss.
+        if target_user.strip().lower() in ("@main", "main"):
+            if msg_type == "file.send" or data.get("file_data"):
+                data.setdefault("request_id", "")
+                return await self._handle_file_stage(app_id, data)
+            await self.downstream_mgr.send_raw_to_downstream(app_id, {
+                "type": "file.stage.error",
+                "request_id": data.get("request_id", ""),
+                "message": 'to="@main" 只接收文件（file.send + file_data）',
+            })
+            return True
+
         if content and msg_type in ("message", "message.send", ""):
             target_ds = self.router.resolve(content, tenant_id)
             if target_ds:
