@@ -616,8 +616,8 @@ class BridgePlatform:
             if staged:
                 content = (
                     f"📎 已暂存: {staged['file_name']} ({self._format_size(staged['size'])})\n"
-                    f"⬇️ 下载链接: {staged['url']}\n"
-                    f"⏰ 链接有效期: {self.file_cache.max_days} 天"
+                    f"下载链接（{self.file_cache.max_days} 天内有效）:\n"
+                    f"{staged['url']}"
                 )
                 payload = {"type": "message.send", "to": from_user, "content": content}
                 if context_token:
@@ -1049,8 +1049,8 @@ class BridgePlatform:
 
                 content = (
                     f"📎 文件: {file_name} ({self._format_size(file_size)})\n"
-                    f"⬇️ 下载链接: {download_url}\n"
-                    f"⏰ 链接有效期: {self.file_cache.max_days} 天\n"
+                    f"下载链接（{self.file_cache.max_days} 天内有效）:\n"
+                    f"{download_url}\n"
                     f"💡 {plugin_name} 不支持直接接收文件，请点击链接下载。"
                 )
             except Exception as e:
