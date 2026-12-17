@@ -288,7 +288,9 @@ class BridgeCommands:
             fid = meta.get("file_id", "")
             expire = str(meta.get("expire_time", "")).replace("T", " ").removesuffix("Z")
             lines.append(f"{i}. {name}（{self._fmt_size(meta.get('size', 0))}，有效期至 {expire}）")
-            lines.append(f"   ⬇️ {self._file_download_url(fid)}")
+            # Bare URL on its own line: any prefix (emoji/space) breaks WeChat's
+            # auto-linkify and the link arrives as dead plain text.
+            lines.append(self._file_download_url(fid))
         if total > self.FILES_LIST_LIMIT:
             lines.append(f"…其余 {total - self.FILES_LIST_LIMIT} 个未显示")
         lines.append("删除: /files -del <file_id|序号>")
