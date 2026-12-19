@@ -130,7 +130,9 @@ class BridgeCommands:
             if not new_pid:
                 aliases = self.router.list_aliases(tenant_id)
                 alias_list = ", ".join(f"@{a}" for a, _, _ in aliases) if aliases else "无"
-                return f"❌ 未找到下游 {target}，可用别名: {alias_list}"
+                return f"❌ 未找到下游 {target}，可用别名: {alias_list}（或 main = 由平台直接处理）"
+            if new_pid == "main":
+                return "✅ 默认目的地已切换为: main（主平台）\n- 指令由 main 直接处理\n- 发送文件/图片自动暂存并返回下载链接"
             plugin = self.config.plugins.get(new_pid)
             name = plugin.name if plugin else new_pid
             alias = f" @{plugin.alias}" if plugin and plugin.alias else ""
