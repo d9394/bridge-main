@@ -608,28 +608,32 @@ class BridgePlatform:
                 await self.upstream_mgr.send_to_upstream(upstream_id, payload)
                 return
 
-        # Inbound media carrying inline file data: stage it on bridge-main and
-        # hand the user a durable HTTP link. The current WeChat connector only
-        # forwards text, so this stays dormant until connectors send file data.
-        if raw_data.get("file_data") and raw_data.get("message_type", "text") != "text":
-            staged = await self._stage_upstream_file(upstream_id, raw_data)
+        # Inbound media (image/file): stage it on bridge-main and hand the user
+        # a durable HTTP link. Always handled here - never routed downstream as
+        # pseudo-text. Requires file_data from the connector (media bytes).
+        if raw_data.get("message_type", "text") != "text":
+            staged = None
+            if raw_data.get("file_data"):
+                staged = await self._stage_upstream_file(upstream_id, raw_data)
             if staged:
                 content = (
                     f"📎 已暂存: {staged['file_name']} ({self._format_size(staged['size'])})\n"
                     f"下载链接（{self.file_cache.max_days} 天内有效）:\n"
                     f"{staged['url']}"
                 )
-                payload = {"type": "message.send", "to": from_user, "content": content}
-                if context_token:
-                    payload["context_token"] = context_token
-                await self.upstream_mgr.send_to_upstream(upstream_id, payload)
-                await self.db.log_message(
-                    from_user, upstream_id, "inbound", raw_data.get("message_type", "file"),
-                    staged["file_name"],
-                    tenant_id=tenant_id,
-                    upstream_plugin_id=upstream_id,
-                )
-                return
+            else:
+                content = "📎 已收到媒体消息，但未能暂存（文件数据缺失或超过大小上限）"
+            payload = {"type": "message.send", "to": from_user, "content": content}
+            if context_token:
+                payload["context_token"] = context_token
+            await self.upstream_mgr.send_to_upstream(upstream_id, payload)
+            await self.db.log_message(
+                from_user, upstream_id, "inbound", raw_data.get("message_type", "file"),
+                raw_data.get("file_name", ""),
+                tenant_id=tenant_id,
+                upstream_plugin_id=upstream_id,
+            )
+            return
 
         downstream_id = self.router.resolve(content, tenant_id)
         if downstream_id:
@@ -649,6 +653,25 @@ class BridgePlatform:
             downstream_id = await self.session_mgr.get_binding(tenant_id, from_user)
         if not downstream_id:
             downstream_id = self.router.get_tenant_default_downstream(tenant_id)
+
+        # Tenant default = "main": the platform itself handles the message
+        # (built-ins already dispatched above; plain text gets the main-direct
+        # notice, never a downstream fallback).
+        if downstream_id == "main":
+            reply = await self._handle_main_direct(from_user, content, tenant_id)
+            await self.upstream_mgr.send_to_upstream(upstream_id, {
+                "type": "message.send",
+                "to": from_user,
+                "content": reply,
+                "context_token": context_token,
+            })
+            await self.db.log_message(
+                from_user, "main", "inbound",
+                raw_data.get("message_type", "text"), content,
+                tenant_id=tenant_id,
+                upstream_plugin_id=upstream_id,
+            )
+            return
 
         clean_content = self.router.strip_mention(content, downstream_id)
 
