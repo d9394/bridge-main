@@ -123,7 +123,7 @@ class WSServer:
         ip = request.remote or "unknown"
         app_id = ""
 
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(max_msg_size=64 * 1024 * 1024)  # file_data base64
         await ws.prepare(request)
 
         try:
@@ -206,7 +206,7 @@ class WSServer:
         ip = request.remote or "unknown"
         app_id = ""
 
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(max_msg_size=64 * 1024 * 1024)  # file_data base64
         await ws.prepare(request)
 
         app_id = ""
