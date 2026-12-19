@@ -78,6 +78,13 @@ class Router:
 
     def set_tenant_default_downstream(self, tenant_id: str, alias_or_id: str) -> Optional[str]:
         alias_lower = alias_or_id.lower().lstrip("@")
+        # "main" = the platform itself: not a plugin, handled as main-direct
+        # routing in the platform (built-in commands, media auto-staging).
+        if alias_lower == "main":
+            tc = self.config.tenants.get(tenant_id)
+            if tc:
+                tc.default_downstream = "main"
+            return "main"
         for pid, p in self.config.plugins.items():
             if p.tenant_id == tenant_id and p.mode == "downstream" and p.enabled:
                 if p.alias and p.alias.lower() == alias_lower:
